@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Every release now includes `hazard_analysis.zip`, and HACS installs from it (the default branch is no longer
+  offered). HACS can now show how many times the integration has been downloaded.
+
 ## [1.1.0] - 2026-11-25
 
 ### Changed

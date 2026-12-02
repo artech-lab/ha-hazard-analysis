@@ -41,7 +41,11 @@ jobs:
 
   # Releasing = changing "version" in manifest.json on main. Once every check
   # above is green, the tag and the GitHub release are created automatically,
-  # with the matching CHANGELOG.md section as notes.
+  # with the matching CHANGELOG.md section as notes and hazard_analysis.zip
+  # attached (HACS installs from it, "zip_release" in hacs.json, and counts its
+  # downloads). The zip is built here, in the same job: a release created with
+  # the workflow token does not start other workflows, so a separate workflow
+  # on "release: published" would never run.
   release:
     name: Release
     needs: [hacs, hassfest, tests]
@@ -61,8 +65,9 @@ jobs:
             exit 0
           fi
           awk -v v="$VERSION" 'index($0, "## [" v "]")==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > notes.md
+          (cd "custom_components/hazard_analysis" && zip -r -X "$GITHUB_WORKSPACE/hazard_analysis.zip" . -x "*__pycache__*")
           if [ -s notes.md ]; then
-            gh release create "v$VERSION" --title "$VERSION" --target "$GITHUB_SHA" --notes-file notes.md
+            gh release create "v$VERSION" hazard_analysis.zip --title "$VERSION" --target "$GITHUB_SHA" --notes-file notes.md
           else
-            gh release create "v$VERSION" --title "$VERSION" --target "$GITHUB_SHA" --generate-notes
+            gh release create "v$VERSION" hazard_analysis.zip --title "$VERSION" --target "$GITHUB_SHA" --generate-notes
           fi

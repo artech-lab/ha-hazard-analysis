@@ -2,6 +2,7 @@
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/docs/faq/custom_repositories)
 [![GitHub release](https://img.shields.io/github/v/release/artech-lab/ha-hazard-analysis)](https://github.com/artech-lab/ha-hazard-analysis/releases)
+[![Downloads](https://img.shields.io/github/downloads/artech-lab/ha-hazard-analysis/total)](https://github.com/artech-lab/ha-hazard-analysis/releases)
 [![Validate](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml/badge.svg)](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
