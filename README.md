@@ -1,6 +1,6 @@
 # Hazard Analysis
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/docs/faq/custom_repositories)
+[![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration)
 [![GitHub release](https://img.shields.io/github/v/release/artech-lab/ha-hazard-analysis)](https://github.com/artech-lab/ha-hazard-analysis/releases)
 [![Downloads](https://img.shields.io/github/downloads/artech-lab/ha-hazard-analysis/total)](https://github.com/artech-lab/ha-hazard-analysis/releases)
 [![Validate](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml/badge.svg)](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml)
@@ -62,8 +62,7 @@ One package contains every step:
 
 [![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=artech-lab&repository=ha-hazard-analysis&category=integration)
 
-1. In HACS (*Marketplace* from Home Assistant 2026.11) search for **Hazard Analysis**. If it is not listed,
-   add `https://github.com/artech-lab/ha-hazard-analysis` as a custom repository with type **Integration**.
+1. In HACS (*Marketplace* from Home Assistant 2026.11) search for **Hazard Analysis**.
 2. Download it and restart Home Assistant.
 
 Manual alternative: copy `custom_components/hazard_analysis` into your `custom_components` folder and restart.
