@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+
+- The card now really hides the confidence bar, the recommended action and the refresh button when they do not apply:
+  their styles overrode the `hidden` attribute.
+
 ## [1.2.0] - 2026-12-09
 
 Until you change the options the analysis stays the same: single AI call, same prompt, same entities. Only the evidence

@@ -296,6 +296,7 @@ class HazardAnalysisCard extends HTMLElement {
     const title = esc(c.name || this._t("default_title"));
     this.shadowRoot.innerHTML = `
 <style>
+  [hidden] { display: none !important; }
   :host { display: block; height: 100%; }
   ha-card { position: relative; overflow: hidden; height: 100%; box-sizing: border-box; display: flex;
     flex-direction: column; padding: 14px 16px 12px; --hz: ${OK_COLOR}; }

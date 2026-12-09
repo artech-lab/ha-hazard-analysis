@@ -60,6 +60,11 @@ def test_card_knows_every_entity_role() -> None:
     assert roles == {key for keys in PLATFORMS.values() for key in keys} - {"ai_engine", "analysis_duration"}
 
 
+def test_card_hides_elements_with_the_hidden_attribute() -> None:
+    # Without this rule, a class that sets `display` keeps hidden elements visible.
+    assert "<style>\n  [hidden] { display: none !important; }\n" in CARD.read_text()
+
+
 def test_version_lives_only_in_the_manifest() -> None:
     version = json.loads((ROOT / "manifest.json").read_text())["version"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", version)
