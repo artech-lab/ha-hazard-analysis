@@ -3,7 +3,7 @@
 
 One ``HazardMonitor`` per config entry does the whole job:
 
-    schedule -> camera images + sensors -> AI Task (timeout, fallback)
+    schedule -> camera images + sensors -> engines (timeout, fallback)
     -> validation -> hysteresis -> entities, alerts, evidence snapshots
 
 It persists its state with ``Store`` so levels, texts and timestamps survive
@@ -13,7 +13,8 @@ a restart, and it never needs helpers, templates or automations.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
+from dataclasses import replace
 from datetime import datetime, timedelta
 import logging
 from pathlib import Path
@@ -46,13 +47,30 @@ from homeassistant.util import dt as dt_util, slugify
 import voluptuous as vol
 
 from . import notify_text
-from .analysis import InvalidResponse, Reading, apply_hysteresis, cadence_minutes, level_name, parse_reading
+from .analysis import (
+    InvalidResponse,
+    Reading,
+    apply_hysteresis,
+    cadence_minutes,
+    level_name,
+    parse_decision,
+    parse_reading,
+    parse_scores,
+    parse_texts,
+    should_save_evidence,
+)
 from .const import (
     ALERT_LEVEL,
     ANALYSIS_TIMEOUT_S,
+    CADENCE_AI_TASK,
+    CADENCE_DECISION,
     CONF_AI_TASK,
     CONF_AREA_DESCRIPTION,
     CONF_CAMERAS,
+    CONF_CATEGORY_ENGINE,
+    CONF_CUSTOM_PROMPT,
+    CONF_DECISION_ACTION,
+    CONF_DECISION_MODEL,
     CONF_ENV_SENSORS,
     CONF_EVIDENCE_PATH,
     CONF_EVIDENCE_RETENTION,
@@ -60,21 +78,34 @@ from .const import (
     CONF_NOTIFY,
     CONF_OCCUPANCY,
     CONF_SAVE_EVIDENCE,
+    CONF_TEXT_AI_TASK,
+    CONF_USE_CUSTOM_PROMPT,
     CONF_WORKDAY,
     DEFAULT_EVIDENCE_RETENTION,
     DEFAULT_SAVE_EVIDENCE,
     DOMAIN,
+    ENGINE_AI_TASK,
+    ENGINE_DECISION,
     EVIDENCE_FOLDER,
     HAZARDS,
     LEGACY_EVIDENCE_FOLDER,
     MAX_LEVEL,
-    OCCUPANCY_COOLDOWN_MIN,
-    STALE_MIN,
     STARTUP_DELAY_S,
     STORAGE_VERSION,
     TASK_NAME,
+    CadenceProfile,
 )
-from .prompt import SensorReading, instructions, language, structure
+from .prompt import (
+    ALL_FIELDS,
+    SCORE_FIELDS,
+    TEXT_FIELDS,
+    SensorReading,
+    decision_state,
+    instructions,
+    language,
+    questions,
+    structure,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -140,9 +171,17 @@ class HazardMonitor:
         conf = {**entry.data, **entry.options}
 
         self.cameras: list[str] = list(conf[CONF_CAMERAS])
-        self.engines: list[str] = [
-            engine for engine in (conf.get(CONF_AI_TASK), conf.get(CONF_FALLBACK_AI_TASK)) if engine
-        ]
+        # Entries saved by an older version lack the newer keys: a missing one means its default.
+        decision = conf.get(CONF_CATEGORY_ENGINE) == ENGINE_DECISION
+        self.decision_action: str | None = (conf.get(CONF_DECISION_ACTION) or None) if decision else None
+        self.decision_model: str = conf.get(CONF_DECISION_MODEL) or ""
+        self.main_engine: str | None = None if decision else conf.get(CONF_AI_TASK)
+        self.fallback_engine: str | None = conf.get(CONF_FALLBACK_AI_TASK) or None
+        self.engines: list[str] = [engine for engine in (self.main_engine, self.fallback_engine) if engine]
+        # Separate text engine; the one that scores the categories needs no second call.
+        text_engine = conf.get(CONF_TEXT_AI_TASK) or None
+        self.text_ai_task: str | None = text_engine if text_engine != self.main_engine else None
+        self.rules: str | None = (conf.get(CONF_CUSTOM_PROMPT) or None) if conf.get(CONF_USE_CUSTOM_PROMPT) else None
         self.occupancy: str | None = conf.get(CONF_OCCUPANCY) or None
         self.workday: str | None = conf.get(CONF_WORKDAY) or None
         self.env_sensors: list[str] = list(conf.get(CONF_ENV_SENSORS) or [])
@@ -164,7 +203,12 @@ class HazardMonitor:
         self.last_attempt: datetime | None = None
         self.last_error: str | None = None
         self.last_duration: float | None = None
-        self.last_engine: str | None = None
+        self.last_engine: str | None = None  # it assigned the levels
+        self.category_engine: str | None = None  # kind of the last engine
+        self.fell_back = False  # the last reading replaced a failed decision engine
+        self.text_engine: str | None = None  # None: texts written by the integration
+        self.text_error: str | None = None
+        self.probabilities: dict[str, list[float]] = {}
         self.alert_state = "clear"
         self.monitoring = True
 
@@ -196,6 +240,12 @@ class HazardMonitor:
         self.last_error = data.get("last_error")
         self.last_duration = data.get("last_duration")
         self.last_engine = data.get("last_engine")
+        # Readings stored before 1.2 came from a single AI Task call.
+        self.category_engine = data.get("category_engine", ENGINE_AI_TASK if self.last_engine else None)
+        self.fell_back = bool(data.get("fell_back", False))
+        self.text_engine = data.get("text_engine", self.last_engine)
+        self.text_error = data.get("text_error")
+        self.probabilities = dict(data.get("probabilities") or {})
         self.alert_state = data.get("alert_state", "clear")
         self.monitoring = bool(data.get("monitoring", True))
         self.used_evidence_dirs = set(data.get("evidence_dirs") or [])
@@ -246,12 +296,22 @@ class HazardMonitor:
             if entity_id
         )
 
+    @property
+    def cadence(self) -> CadenceProfile:
+        """Cadence of the engine in use.
+
+        While the fallback AI Task entity stands in for the decision engine, its
+        own slower cadence applies: it may be slow or paid for by the call.
+        """
+        return CADENCE_DECISION if self.decision_action and not self.fell_back else CADENCE_AI_TASK
+
     def next_due(self) -> datetime | None:
         """When the next periodic analysis is due (``None``: right away)."""
         if self.last_attempt is None:
             return None
         failed = self.last_error is not None
-        return self.last_attempt + timedelta(minutes=cadence_minutes(self.max_level, self.is_active(), failed))
+        minutes = cadence_minutes(self.max_level, self.is_active(), failed, self.cadence)
+        return self.last_attempt + timedelta(minutes=minutes)
 
     @property
     def stale(self) -> bool:
@@ -260,10 +320,12 @@ class HazardMonitor:
             return False
         if self.last_analysis is None:
             return self.last_error is not None
-        return dt_util.utcnow() - self.last_analysis > timedelta(minutes=STALE_MIN)
+        return dt_util.utcnow() - self.last_analysis > timedelta(minutes=self.cadence.stale)
 
     @callback
     def _on_tick(self, _now: Any = None) -> None:
+        if self.stale:
+            self._notify()  # time alone turns the problem sensor on
         if not self.monitoring or self.running:
             return
         due = self.next_due()
@@ -275,7 +337,8 @@ class HazardMonitor:
         new = event.data["new_state"]
         if not self.monitoring or self.running or new is None or new.state != STATE_ON:
             return
-        if self.last_attempt and dt_util.utcnow() - self.last_attempt < timedelta(minutes=OCCUPANCY_COOLDOWN_MIN):
+        cooldown = timedelta(minutes=self.cadence.occupancy_cooldown)
+        if self.last_attempt and dt_util.utcnow() - self.last_attempt < cooldown:
             return
         self.schedule("occupancy")
 
@@ -327,8 +390,19 @@ class HazardMonitor:
 
         return sorted(self.engines, key=unavailable)
 
-    async def _async_call_engine(self, engine: str, prompt: str) -> Any:
+    async def _async_generate(
+        self, engine: str, fields: tuple[str, ...] = ALL_FIELDS, levels: dict[str, int] | None = None
+    ) -> Any:
         """Run one AI Task call with a hard timeout and return its ``data``."""
+        prompt = instructions(
+            self._camera_names(),
+            self._sensor_readings(),
+            self.hass.config.language,
+            self.area_description,
+            rules=self.rules,
+            fields=fields,
+            levels=levels,
+        )
         async with asyncio.timeout(ANALYSIS_TIMEOUT_S):
             response = await self.hass.services.async_call(
                 "ai_task",
@@ -337,7 +411,7 @@ class HazardMonitor:
                     "task_name": TASK_NAME,
                     "entity_id": engine,
                     "instructions": prompt,
-                    "structure": structure(),
+                    "structure": structure(fields),
                     "attachments": [
                         {"media_content_id": f"media-source://camera/{entity_id}", "media_content_type": "image/jpeg"}
                         for entity_id in self.cameras
@@ -348,6 +422,72 @@ class HazardMonitor:
             )
         return (response or {}).get("data")
 
+    async def _async_decide(self, action: str) -> Reading:
+        """Ask the decision engine one scored question per category."""
+        data: dict[str, Any] = {
+            "questions": questions(),
+            "images": list(self.cameras),  # same order as the views listed in "state"
+            "state": decision_state(
+                self._camera_names(), self._sensor_readings(), self.area_description, rules=self.rules
+            ),
+        }
+        if self.decision_model:
+            data["model"] = self.decision_model
+        domain, _, service = action.partition(".")
+        async with asyncio.timeout(ANALYSIS_TIMEOUT_S):
+            response = await self.hass.services.async_call(domain, service, data, blocking=True, return_response=True)
+        return parse_decision(response)
+
+    async def _async_read(self, engine: str) -> Reading:
+        """Levels and texts, or only the levels when another engine writes the texts."""
+        if self._needs_texts(engine):
+            return parse_scores(await self._async_generate(engine, SCORE_FIELDS))
+        return parse_reading(await self._async_generate(engine), language(self.hass.config.language)[1])
+
+    async def _async_texts(self, engine: str, levels: dict[str, int]) -> dict[str, Any]:
+        data = await self._async_generate(engine, TEXT_FIELDS, levels)
+        return parse_texts(data, language(self.hass.config.language)[1])
+
+    def _needs_texts(self, engine: str) -> bool:
+        """Whether the levels of this engine come without texts."""
+        return engine == self.decision_action or (self.text_ai_task is not None and engine == self.main_engine)
+
+    async def _async_try[T](self, what: str, engine: str, call: Awaitable[T], errors: list[str]) -> T | None:
+        """Result of an engine call, or ``None`` after recording and logging its error."""
+        try:
+            return await call
+        except TimeoutError:
+            errors.append(f"{engine}: no answer within {ANALYSIS_TIMEOUT_S} s")
+        except InvalidResponse as err:
+            errors.append(f"{engine}: invalid response (field '{err}')")
+        except (HomeAssistantError, vol.Invalid, ValueError, KeyError) as err:
+            errors.append(f"{engine}: {err}")
+        except Exception as err:  # whatever a third-party action raises, the next engine must still run
+            errors.append(f"{engine}: {type(err).__name__} {err}")
+        _LOGGER.warning("Hazard analysis (%s) failed: %s", what, errors[-1])
+        return None
+
+    async def _async_scores(self, reason: str, errors: list[str]) -> tuple[Reading, str] | None:
+        """Reading and name of the first engine that answers."""
+        if action := self.decision_action:
+            reading = await self._async_try(reason, action, self._async_decide(action), errors)
+            if reading is not None:
+                return reading, action
+        for engine in self._engine_order():
+            reading = await self._async_try(reason, engine, self._async_read(engine), errors)
+            if reading is not None:
+                return reading, engine
+        return None
+
+    async def _async_add_texts(self, reading: Reading, errors: list[str]) -> tuple[Reading, str | None]:
+        """Complete a reading that has only the levels, with the engine that wrote the texts; never fails."""
+        if self.text_ai_task:
+            for engine in dict.fromkeys(filter(None, (self.text_ai_task, self.fallback_engine))):
+                call = self._async_texts(engine, reading.levels)
+                if (texts := await self._async_try("texts", engine, call, errors)) is not None:
+                    return replace(reading, **texts), engine
+        return replace(reading, **notify_text.report(self.hass.config.language, reading.levels)), None
+
     async def async_analyze(self, reason: str = "manual") -> bool:
         """Run one analysis. Returns ``True`` on success; never raises."""
         if self._lock.locked():
@@ -356,41 +496,39 @@ class HazardMonitor:
             self.running = True
             self._notify()
             started = time.monotonic()
-            lang = self.hass.config.language
-            _, no_action = language(lang)
-            prompt = instructions(self._camera_names(), self._sensor_readings(), lang, self.area_description)
             errors: list[str] = []
-            reading: Reading | None = None
+            text_errors: list[str] = []
+            result: tuple[Reading, str] | None = None
             try:
-                for engine in self._engine_order():
-                    try:
-                        reading = parse_reading(await self._async_call_engine(engine, prompt), no_action)
-                    except TimeoutError:
-                        errors.append(f"{engine}: no answer within {ANALYSIS_TIMEOUT_S} s")
-                    except InvalidResponse as err:
-                        errors.append(f"{engine}: invalid response (field '{err}')")
-                    except (HomeAssistantError, vol.Invalid, ValueError, KeyError) as err:
-                        errors.append(f"{engine}: {err}")
-                    else:
-                        self.last_engine = engine
-                        break
-                    _LOGGER.warning("Hazard analysis (%s) failed: %s", reason, errors[-1])
+                result = await self._async_scores(reason, errors)
+                if result is not None:
+                    reading, engine = result
+                    text_engine: str | None = engine
+                    if self._needs_texts(engine):
+                        reading, text_engine = await self._async_add_texts(reading, text_errors)
             finally:
                 self.running = False
                 self.last_attempt = dt_util.utcnow()
                 self.last_duration = round(time.monotonic() - started, 1)
 
-            if reading is None:
+            if result is None:
                 self.last_error = "; ".join(errors) or "no AI Task entity configured"
                 self._save()
                 self._notify()
                 return False
 
             self.last_error = None
+            self.last_engine = engine
+            self.category_engine = ENGINE_DECISION if engine == self.decision_action else ENGINE_AI_TASK
+            self.fell_back = self.decision_action is not None and engine != self.decision_action
+            self.text_engine = text_engine
+            self.text_error = "; ".join(text_errors) or None
+            self.probabilities = reading.probabilities
             await self._async_apply(reading)
             return True
 
     async def _async_apply(self, reading: Reading) -> None:
+        previous_max = self.max_level
         write, self.deescalation_pending = apply_hysteresis(self.max_level, reading, self.deescalation_pending)
         if write:
             self.levels = dict(reading.levels)
@@ -402,8 +540,8 @@ class HazardMonitor:
         self._save()
         self._notify()
 
-        if self.save_evidence and reading.max_level >= ALERT_LEVEL:
-            await self._async_save_evidence(reading.max_level)
+        if self.save_evidence and should_save_evidence(previous_max, self.max_level):
+            await self._async_save_evidence(self.max_level)
         await self._async_alert()
 
     # ----------------------------------------------------------------- alerts
@@ -502,6 +640,11 @@ class HazardMonitor:
             "last_error": self.last_error,
             "last_duration": self.last_duration,
             "last_engine": self.last_engine,
+            "category_engine": self.category_engine,
+            "fell_back": self.fell_back,
+            "text_engine": self.text_engine,
+            "text_error": self.text_error,
+            "probabilities": self.probabilities,
             "alert_state": self.alert_state,
             "monitoring": self.monitoring,
             "evidence_dirs": sorted(self.used_evidence_dirs),
@@ -518,6 +661,7 @@ class HazardMonitor:
             "version": self.version,
             "running": self.running,
             "active": self.is_active(),
+            "cadence_profile": self.cadence.name,
             "next_due": _iso(self.next_due()),
             "cameras": len(self.cameras),
             "engines": len(self.engines),

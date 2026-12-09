@@ -484,7 +484,9 @@ class HazardAnalysisCard extends HTMLElement {
     // Confidence
     const conf = this._st(ents.confidence);
     const cv = conf && !BAD.has(conf.state) ? parseFloat(conf.state) : NaN;
-    $("foot").hidden = !c.show_confidence || isNaN(cv);
+    // A decision engine reports how sure it is of a level, not how clear the evidence is.
+    const decision = !!risk && risk.attributes.category_engine === "decision";
+    $("foot").hidden = !c.show_confidence || decision || isNaN(cv);
     if (!isNaN(cv)) {
       $("conf").style.width = Math.max(0, Math.min(100, cv * 10)) + "%";
       $("confval").textContent = Math.round(cv) + "/10";

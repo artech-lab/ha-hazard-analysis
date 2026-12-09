@@ -3,8 +3,15 @@
 [![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/integration)
 [![GitHub release](https://img.shields.io/github/v/release/artech-lab/ha-hazard-analysis)](https://github.com/artech-lab/ha-hazard-analysis/releases)
 [![Downloads](https://img.shields.io/github/downloads/artech-lab/ha-hazard-analysis/total)](https://github.com/artech-lab/ha-hazard-analysis/releases)
+[![Downloads of the latest release](https://img.shields.io/github/downloads/artech-lab/ha-hazard-analysis/latest/total)](https://github.com/artech-lab/ha-hazard-analysis/releases/latest)
+<!-- Enable when hazard_analysis appears in https://analytics.home-assistant.io/custom_integrations.json
+[![Active installations](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fanalytics.home-assistant.io%2Fcustom_integrations.json&query=%24.hazard_analysis.total&label=installations&logo=home-assistant&color=41BDF5&cacheSeconds=21600)](https://analytics.home-assistant.io/custom_integrations.json)
+-->
 [![Validate](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml/badge.svg)](https://github.com/artech-lab/ha-hazard-analysis/actions/workflows/validate.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
+Download counts come from the GitHub releases, which HACS installs; active installations, once listed, from the Home
+Assistant instances that share their analytics.
 
 **AI safety monitoring for a lab, workshop or garage** from the cameras you already have. An AI vision
 model looks at the area on a dynamic schedule, scores five hazard categories from 0 to 4, explains why
@@ -39,7 +46,7 @@ One package contains every step:
 - **Dynamic schedule** — the higher the risk, the more often it looks (see [Schedule](#schedule)).
 - **Alerts** — a persistent notification on *high* and *critical*, optional push notifications with the camera
   image, and a "cleared" message when the risk goes back down.
-- **Evidence (opt-in)** — on *high* or *critical* a snapshot of every camera can be saved in a private folder;
+- **Evidence (opt-in)** — when the risk rises to *high* or *critical* a snapshot of every camera can be saved in a private folder;
   off by default (see [Privacy](#privacy)).
 - **Dashboard card** — served and loaded by the integration itself: no dashboard resource to add, and it is
   always the version that matches the integration.
@@ -55,7 +62,7 @@ One package contains every step:
   [Anthropic](https://www.home-assistant.io/integrations/anthropic/). Add an *AI Task* service to that
   integration if it has none yet.
 
-> **Privacy** — with a cloud provider the camera images leave your network at every analysis. A local model
+> **Privacy** — the camera images go to **every engine you select**; with a cloud provider they leave your network at every analysis. A local model
 > (Ollama) keeps them at home. Tell the people who work in the monitored area.
 
 ## Installation
@@ -97,7 +104,9 @@ The first analysis runs 30 seconds after setup. Add one entry per area to monito
 
 | Option | Description |
 | --- | --- |
-| Fallback AI Task entity | Used when the main engine is unavailable, fails or does not answer within 3 minutes (for example a cloud model behind a local one). |
+| Engines | Who scores the categories and who writes the texts, see [Engines](#engines). |
+| Fallback AI Task entity | In *Engines*. Used when another engine is unavailable, fails or does not answer within 3 minutes (for example a cloud model behind a local one). |
+| Prompt | Your own rules for the AI, see [Custom prompt](#custom-prompt). |
 | Working hours entity | A Workday binary sensor, a `schedule` or any on/off entity: while on, the faster schedule applies. |
 | Environment sensors | PM10/PM2.5, CO2, CO, VOC, temperature, smoke, gas or leak sensors of the area. They are given to the AI with reference ranges, as corroboration only: a sensor alone never raises a score. |
 | Push notification services | `notify` services that receive the alerts, e.g. `mobile_app_phone`. The image of the first camera is attached. |
@@ -113,11 +122,11 @@ The first analysis runs 30 seconds after setup. Add one entry per area to monito
 | `name` | "Area hazards" (localized) | Card title. |
 | `show_summary` | `true` | AI summary. |
 | `show_recommendation` | `true` | Recommended action, hidden when no action is needed. |
-| `show_confidence` | `true` | Confidence bar. |
+| `show_confidence` | `true` | Confidence bar, always hidden with the [decision engine](#decision-engine). |
 | `show_refresh` | `true` | Button for a new analysis; it spins while one is running. |
 
 The subtitle tells how fresh the analysis is and turns orange when the last attempt failed or no analysis
-succeeded for 90 minutes. "De-escalating · awaiting confirmation" appears while a lower reading waits for
+succeeded for too long (see [Schedule](#schedule)). "De-escalating · awaiting confirmation" appears while a lower reading waits for
 its confirmation. Tap the header, a category, the action or the confidence bar to open the related entity.
 
 <img src="https://raw.githubusercontent.com/artech-lab/ha-hazard-analysis/main/images/card-it.png" alt="The card in Italian, demo data" width="760">
@@ -129,39 +138,89 @@ Home Assistant.
 
 | Entity | Description |
 | --- | --- |
-| `sensor.hazard_monitor_risk_level` | `none`, `low`, `medium`, `high` or `critical`: the highest category. Attributes: `level` (0–4), `levels`. |
-| `sensor.hazard_monitor_fire`, `_smoke`, `_flood`, `_accident`, `_other` | Level of each category, 0–4. |
+| `sensor.hazard_monitor_risk_level` | `none`, `low`, `medium`, `high` or `critical`: the highest category. Attributes: `level` (0–4), `levels`, `category_engine` (`ai_task` or `decision`: what produced the last reading). |
+| `sensor.hazard_monitor_fire`, `_smoke`, `_flood`, `_accident`, `_other` | Level of each category, 0–4. With the decision engine, attribute `probabilities`: the probability of each level. |
 | `sensor.hazard_monitor_confidence` | Clarity of the evidence, 0–10. |
 | `sensor.hazard_monitor_summary` | Why the levels are what they are. |
 | `sensor.hazard_monitor_recommendation` | Corrective action. Attribute `action_required`. |
 | `sensor.hazard_monitor_last_analysis` | Time of the last successful analysis. |
 | `binary_sensor.hazard_monitor_hazard` | `on` (unsafe) at level 3 or more. |
-| `binary_sensor.hazard_monitor_problem` | `on` when the last attempt failed or nothing succeeded for 90 minutes. Attributes `last_error`, `last_attempt`. |
+| `binary_sensor.hazard_monitor_problem` | `on` when the last attempt failed or nothing succeeded for too long: 90 minutes, 15 with the decision engine. Attributes `last_error`, `last_attempt`. |
 | `binary_sensor.hazard_monitor_analyzing` | `on` while an analysis is running. |
 | `binary_sensor.hazard_monitor_deescalation_pending` | `on` while a lower reading waits for confirmation. |
 | `button.hazard_monitor_analyze_now` | Runs an analysis right away. |
 | `switch.hazard_monitor_monitoring` | Pauses the automatic analyses (the button still works). |
 | `sensor.hazard_monitor_analysis_duration` | Diagnostic: duration of the last attempt. |
-| `sensor.hazard_monitor_ai_engine` | Diagnostic, disabled by default: the AI Task entity that answered. |
+| `sensor.hazard_monitor_ai_engine` | Diagnostic, disabled by default: the engine that assigned the levels. Attribute `text_engine`: the one that wrote the texts. |
 
 Levels, texts and timestamps are stored and survive restarts. Use the entities in your own automations, for
 example to switch off a smart plug when `sensor.hazard_monitor_fire` reaches 3.
 
+## Engines
+
+By default one AI Task entity does everything in a single call. The *Engines* section of the options splits the two
+roles:
+
+| Categories | Text engine | What happens |
+| --- | --- | --- |
+| Generative (AI Task) | empty | One call returns levels, confidence, summary and recommended action (default). |
+| Generative (AI Task) | another entity | The main entity assigns the levels, then the text engine explains them. |
+| Decision | empty | The decision engine assigns the levels; the integration writes a short standard text. |
+| Decision | an entity | The decision engine assigns the levels, then the text engine explains them. |
+
+If the text engine fails, the fallback entity is tried, then the standard text: the levels are applied in any case.
+
+### Decision engine
+
+Any Home Assistant action that accepts `questions` and `images`, answers *scored questions* and returns a response. The
+list offers the ones found; you can also type the name of another one as `domain.action`. Each analysis is one request
+with all the cameras and five questions, one per category, whose five levels are concrete situations.
+
+- The level comes from the probabilities: the highest one that, together with those above it, reaches 50 %. An answer
+  split between *none* and *critical* is *critical*.
+- The card hides the confidence bar: the value says how sure the engine is, not how clear the evidence is. The sensor
+  remains.
+- Without a text engine the summary only lists the levels.
+- If it fails, only the **fallback AI Task entity** answers, with a complete call. To use the main entity, select it as
+  the fallback too.
+
+### Custom prompt
+
+Turn on *Use a custom prompt* in the *Prompt* section and edit the text, which starts as the default rules. It applies
+to every engine; turning it off restores the default and keeps your text. Three placeholders insert the current data:
+
+| Placeholder | Content |
+| --- | --- |
+| `[[views]]` | Numbered list of the camera views. |
+| `[[area]]` | Area description; nothing if it is empty. |
+| `[[sensors]]` | Sensor readings, followed by the 0–4 scale (without it for the decision engine). |
+
+You can move them; if one is missing, its block is added at the end. The output format and language are always added by
+the integration, so a custom prompt cannot break the answer.
+
+> Levels obtained with different engines or prompts may not be comparable.
+
 ## Schedule
 
-Minutes between two analyses, by the current highest level:
+Minutes between two analyses, by the current highest level. *Active* means occupied or working hours, *idle* is the
+24/7 baseline; without an occupancy or working hours entity *active* always applies.
 
-| Level | Occupied or working hours | Otherwise (24/7 baseline) |
+| Level | AI Task, active | AI Task, idle | Decision engine, active | Decision engine, idle |
+| --- | --- | --- | --- | --- |
+| none (0) | 15 | 60 | 2 | 10 |
+| low (1) | 10 | 30 | 2 | 5 |
+| medium (2) | 5 | 5 | 1 | 1 |
+| high (3) | 2 | 2 | 1 | 1 |
+| critical (4) | 1 | 1 | 1 | 1 |
+
+| | AI Task | Decision engine |
 | --- | --- | --- |
-| none (0) | 15 | 60 |
-| low (1) | 10 | 30 |
-| medium (2) | 5 | 5 |
-| high (3) | 2 | 2 |
-| critical (4) | 1 | 1 |
+| Extra analysis when the occupancy sensor turns on: at most one every | 10 min | 2 min |
+| Next attempt after a failure: within | 5 min | 2 min |
+| Problem sensor on without a successful analysis for | 90 min | 15 min |
 
-Without an occupancy or working hours entity the first column always applies. When the occupancy sensor
-turns on, an extra analysis runs (at most one every 10 minutes). After a failed attempt the next one comes
-within 5 minutes.
+While the fallback AI Task entity stands in for a failed decision engine, the AI Task values apply, until the decision
+engine answers again.
 
 ## Scoring
 
@@ -184,8 +243,8 @@ corroboration only. Confidence measures how clear the evidence is, not how safe 
 ## Privacy
 
 - **Default** — evidence snapshots are **off**: no image is written and no folder is created. Turn on
-  *Save evidence snapshots* during setup or in the options to save one image per camera at every *high* or
-  *critical* reading.
+  *Save evidence snapshots* during setup or in the options to save one image per camera when the risk
+  rises to *high* or *critical*: once per rise, not at every reading while it stays there.
 - **Location** — `/config/hazard_analysis/evidence`, outside the Media folder and `www`: the images are not
   shown in the media browser or the card, not attached to notifications and not served over HTTP. Read them
   through file access to the configuration folder (for example the Samba or SSH app). They are included in
@@ -199,7 +258,8 @@ corroboration only. Confidence measures how clear the evidence is, not how safe 
   in the Media folder `hazard_analysis` stay there, visible to every user, until they expire with the new
   retention; delete them by hand to remove them earlier.
 - **Other images** — push notifications link to the live camera image through the authenticated camera proxy.
-  A cloud AI provider receives the camera images at every analysis (see [Requirements](#requirements)).
+  Every selected engine receives the camera images at every analysis: main, fallback, text and decision engine (see
+  [Requirements](#requirements)).
 
 ## Troubleshooting
 

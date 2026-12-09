@@ -8,19 +8,21 @@ stored levels + context -> minutes until the next analysis
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
 from .const import (
-    CADENCE_ACTIVE,
-    CADENCE_IDLE,
+    ALERT_LEVEL,
+    CADENCE_AI_TASK,
+    DECISION_THRESHOLD,
     HAZARDS,
     LEVELS,
     MAX_CONFIDENCE,
     MAX_LEVEL,
     MAX_TEXT,
-    RETRY_MIN,
+    CadenceProfile,
 )
 
 
@@ -37,6 +39,8 @@ class Reading:
     summary: str
     recommendation: str
     action_required: bool
+    # Probability of each level, by category: decision engine only.
+    probabilities: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def max_level(self) -> int:
@@ -77,15 +81,91 @@ def parse_reading(data: Any, no_action: str) -> Reading:
         raise InvalidResponse("data")
     levels = {key: _clamp(_number(data, key), MAX_LEVEL) for key in HAZARDS}
     confidence = _clamp(_number(data, "confidence"), MAX_CONFIDENCE)
+    return Reading(levels=levels, confidence=confidence, **_texts(data, no_action))
+
+
+def parse_scores(data: Any) -> Reading:
+    """Validate an AI response with the levels and the confidence only."""
+    return parse_reading(data, "")
+
+
+def _texts(data: Mapping[str, Any], no_action: str) -> dict[str, Any]:
     recommendation = _text(data.get("recommendation"))
     normalized = recommendation.lower().rstrip(". ")
     action_required = bool(normalized) and normalized not in {no_action.lower(), "none", "n/a", "-"}
+    return {
+        "summary": _text(data.get("summary")),
+        "recommendation": recommendation if action_required else no_action,
+        "action_required": action_required,
+    }
+
+
+def parse_texts(data: Any, no_action: str) -> dict[str, Any]:
+    """Validate the answer of a separate text engine: the text fields of a ``Reading``."""
+    if not isinstance(data, Mapping):
+        raise InvalidResponse("data")
+    for key in ("summary", "recommendation"):
+        if not _text(data.get(key)):
+            raise InvalidResponse(key)
+    return _texts(data, no_action)
+
+
+def _probabilities(value: Any) -> list[float] | None:
+    """Probabilities of the levels 0-4, ``None`` when missing or malformed."""
+    if not isinstance(value, Mapping):
+        return None
+    by_level = {str(key): probability for key, probability in value.items()}
+    try:
+        result = [max(0.0, min(1.0, _number(by_level, str(level)))) for level in range(MAX_LEVEL + 1)]
+    except InvalidResponse:
+        return None
+    return result if any(result) else None
+
+
+def decision_level(probabilities: list[float]) -> int:
+    """Highest level N with P(>=N) at or above the threshold.
+
+    An answer split between "none" and "critical" is critical, not the "medium"
+    of their average: fail-safe towards an alarm.
+    """
+    for level in range(MAX_LEVEL, 0, -1):
+        if sum(probabilities[level:]) >= DECISION_THRESHOLD - 1e-9:  # float rounding
+            return level
+    return 0
+
+
+def parse_decision(response: Any) -> Reading:
+    """Validate the answers of a decision engine. The texts are left empty."""
+    answers = response.get("answers") if isinstance(response, Mapping) else None
+    if not isinstance(answers, Mapping):
+        raise InvalidResponse("answers")
+    levels: dict[str, int] = {}
+    probabilities: dict[str, list[float]] = {}
+    confidences: list[float] = []
+    for key in HAZARDS:
+        answer = answers.get(key)
+        if not isinstance(answer, Mapping):
+            raise InvalidResponse(key)
+        try:
+            score = _number(answer, "score")
+        except InvalidResponse:
+            raise InvalidResponse(f"{key}.score") from None
+        if (values := _probabilities(answer.get("probabilities"))) is None:
+            levels[key] = _clamp(score, MAX_LEVEL)
+        else:
+            levels[key] = decision_level(values)
+            probabilities[key] = [round(value, 4) for value in values]
+        # Informative only: a missing confidence must not discard the levels.
+        with suppress(InvalidResponse):
+            confidences.append(max(0.0, min(1.0, _number(answer, "confidence"))))
+    mean = sum(confidences) / len(confidences) if confidences else 0
     return Reading(
         levels=levels,
-        confidence=confidence,
-        summary=_text(data.get("summary")),
-        recommendation=recommendation if action_required else no_action,
-        action_required=action_required,
+        confidence=max(1, _clamp(mean * MAX_CONFIDENCE, MAX_CONFIDENCE)),
+        summary="",
+        recommendation="",
+        action_required=False,
+        probabilities=probabilities,
     )
 
 
@@ -102,11 +182,18 @@ def apply_hysteresis(current_max: int, reading: Reading, pending: bool) -> tuple
     return True, False
 
 
-def cadence_minutes(level: int, active: bool, last_failed: bool = False) -> int:
+def should_save_evidence(previous_max: int, new_max: int) -> bool:
+    """Whether the stored level (after the hysteresis) rose to the alert level or above it."""
+    return new_max >= ALERT_LEVEL and new_max > previous_max
+
+
+def cadence_minutes(
+    level: int, active: bool, last_failed: bool = False, profile: CadenceProfile = CADENCE_AI_TASK
+) -> int:
     """Minutes to wait after the last analysis."""
-    table = CADENCE_ACTIVE if active else CADENCE_IDLE
+    table = profile.active if active else profile.idle
     minutes = table[max(0, min(MAX_LEVEL, level))]
-    return min(minutes, RETRY_MIN) if last_failed else minutes
+    return min(minutes, profile.retry) if last_failed else minutes
 
 
 def level_name(level: int) -> str:

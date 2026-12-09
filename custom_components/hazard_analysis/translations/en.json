@@ -15,10 +15,10 @@
         "data_description": {
           "name": "Used for the device and as the prefix of the entity IDs.",
           "cameras": "One to four views of the same area, analysed together.",
-          "ai_task_entity": "An AI Task entity with image support (Ollama, OpenAI, Google Gemini, Anthropic…), configured in its own integration.",
+          "ai_task_entity": "An AI Task entity with image support, configured in its own integration.",
           "occupancy_entity": "When it turns on, an extra analysis runs; while it is on, the faster schedule applies.",
           "area_description": "A sentence of context for the AI, for example: electronics lab with soldering stations and a 3D printer.",
-          "save_evidence": "Off by default. On a high or critical reading, save a snapshot of every camera in a private folder outside the Media folder."
+          "save_evidence": "Off by default. When the risk rises to high or critical, save a snapshot of every camera in a private folder outside the Media folder."
         }
       }
     },
@@ -29,7 +29,7 @@
       "evidence_path_not_writable": "The evidence folder cannot be created or written to."
     },
     "abort": {
-      "no_ai_task": "No AI Task entity with image support was found. Set up an AI integration that provides one (for example Ollama, OpenAI, Google Gemini or Anthropic), then add Hazard Analysis again."
+      "no_ai_task": "No AI Task entity with image support was found. Set up an AI integration that provides one, then add Hazard Analysis again."
     }
   },
   "options": {
@@ -38,8 +38,6 @@
         "title": "Hazard monitor options",
         "data": {
           "cameras": "Cameras",
-          "ai_task_entity": "AI Task entity",
-          "fallback_ai_task_entity": "Fallback AI Task entity (optional)",
           "occupancy_entity": "Occupancy sensor (optional)",
           "workday_entity": "Working hours entity (optional)",
           "environment_sensors": "Environment sensors (optional)",
@@ -51,16 +49,48 @@
         },
         "data_description": {
           "cameras": "One to four views of the same area, analysed together.",
-          "ai_task_entity": "An AI Task entity with image support (Ollama, OpenAI, Google Gemini, Anthropic…), configured in its own integration.",
-          "fallback_ai_task_entity": "Used when the main engine is unavailable, fails or does not answer within 3 minutes.",
           "occupancy_entity": "When it turns on, an extra analysis runs; while it is on, the faster schedule applies.",
           "workday_entity": "While it is on (e.g. Workday binary sensor or a schedule) the faster schedule applies.",
           "environment_sensors": "Particulate, CO2, temperature, smoke or leak sensors of the area: given to the AI as corroborating evidence.",
           "area_description": "A sentence of context for the AI, for example: electronics lab with soldering stations and a 3D printer.",
           "notify_services": "Besides the persistent notification, send the alerts to these notify services (for example mobile_app_phone).",
-          "save_evidence": "On a high or critical reading, save a snapshot of every camera in a private folder outside the Media folder.",
+          "save_evidence": "When the risk rises to high or critical, save a snapshot of every camera in a private folder outside the Media folder.",
           "evidence_retention_days": "Older snapshots are deleted, including those left in the old Media folder. It applies even when saving is off.",
           "evidence_path": "Absolute path, outside the media folders and www. Empty: hazard_analysis/evidence in the configuration folder. Existing snapshots are not moved."
+        },
+        "sections": {
+          "engines": {
+            "name": "Engines",
+            "description": "Who scores the hazard categories and who writes the texts. The camera images go to every engine selected here.",
+            "data": {
+              "category_engine": "Category engine",
+              "ai_task_entity": "AI Task entity",
+              "fallback_ai_task_entity": "Fallback AI Task entity (optional)",
+              "decision_action": "Decision action",
+              "decision_model": "Decision model (optional)",
+              "text_ai_task_entity": "Text engine (optional)"
+            },
+            "data_description": {
+              "category_engine": "Who assigns the levels of the hazard categories.",
+              "ai_task_entity": "Generative engine: an AI Task entity with image support. It scores the categories and, without a separate text engine, writes the texts. Not used when the decision engine scores the categories.",
+              "fallback_ai_task_entity": "Used when another engine is unavailable, fails or does not answer within 3 minutes. It is the only one that can replace the decision engine: choose it for that purpose even if it is the main entity.",
+              "decision_action": "For the decision engine: an action that answers scored questions about images, as domain.action.",
+              "decision_model": "Passed to the decision action only if filled in.",
+              "text_ai_task_entity": "Writes the summary and the recommended action in a second call. Empty: the generative engine writes them in its only call; with the decision engine, the integration does."
+            }
+          },
+          "prompt": {
+            "name": "Prompt",
+            "description": "The rules given to the AI. The 0–4 scale and the output format are always added by the integration.",
+            "data": {
+              "use_custom_prompt": "Use a custom prompt",
+              "custom_prompt": "Custom prompt"
+            },
+            "data_description": {
+              "use_custom_prompt": "Turning it off restores the default rules; your text is kept.",
+              "custom_prompt": "[[views]], [[area]] and [[sensors]] insert the list of the views, the area description and the sensor readings followed by the scale. You can move them; if one is missing, its block is added at the end."
+            }
+          }
         }
       }
     },
@@ -70,7 +100,11 @@
       "evidence_path_absolute": "Enter an absolute path, starting with /.",
       "evidence_path_media": "The evidence folder is inside a media folder, which every user can browse. Choose another one.",
       "evidence_path_www": "The evidence folder is inside www, which is served without login. Choose another one.",
-      "evidence_path_not_writable": "The evidence folder cannot be created or written to."
+      "evidence_path_not_writable": "The evidence folder cannot be created or written to.",
+      "decision_action_required": "Choose the decision action, in the form domain.action.",
+      "custom_prompt_empty": "Write the custom prompt or turn it off.",
+      "custom_prompt_too_long": "The custom prompt is longer than 20000 characters.",
+      "custom_prompt_placeholder": "Unknown placeholder in the custom prompt. The valid ones are [[views]], [[area]] and [[sensors]]."
     }
   },
   "entity": {
@@ -117,23 +151,51 @@
           },
           "levels": {
             "name": "Levels"
+          },
+          "category_engine": {
+            "name": "Category engine"
           }
         }
       },
       "fire": {
-        "name": "Fire"
+        "name": "Fire",
+        "state_attributes": {
+          "probabilities": {
+            "name": "Level probabilities"
+          }
+        }
       },
       "smoke": {
-        "name": "Smoke"
+        "name": "Smoke",
+        "state_attributes": {
+          "probabilities": {
+            "name": "Level probabilities"
+          }
+        }
       },
       "flood": {
-        "name": "Flood"
+        "name": "Flood",
+        "state_attributes": {
+          "probabilities": {
+            "name": "Level probabilities"
+          }
+        }
       },
       "accident": {
-        "name": "Accident"
+        "name": "Accident",
+        "state_attributes": {
+          "probabilities": {
+            "name": "Level probabilities"
+          }
+        }
       },
       "other": {
-        "name": "Other hazards"
+        "name": "Other hazards",
+        "state_attributes": {
+          "probabilities": {
+            "name": "Level probabilities"
+          }
+        }
       },
       "confidence": {
         "name": "Confidence",
@@ -161,12 +223,25 @@
         "name": "Analysis duration"
       },
       "ai_engine": {
-        "name": "AI engine"
+        "name": "AI engine",
+        "state_attributes": {
+          "text_engine": {
+            "name": "Text engine"
+          }
+        }
       }
     },
     "switch": {
       "monitoring": {
         "name": "Monitoring"
+      }
+    }
+  },
+  "selector": {
+    "category_engine": {
+      "options": {
+        "ai_task": "Generative (AI Task)",
+        "decision": "Decision (scored questions)"
       }
     }
   }

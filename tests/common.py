@@ -7,8 +7,11 @@ from typing import Any
 from homeassistant.components.ai_task import AITaskEntityFeature
 from homeassistant.core import HomeAssistant
 
+from custom_components.hazard_analysis.const import HAZARDS
+
 ENGINE = "ai_task.vision"
 FALLBACK = "ai_task.cloud"
+DECISION = "test_decision.ask"
 CAMERAS = ["camera.area_north", "camera.area_south"]
 
 SAFE: dict[str, Any] = {
@@ -26,6 +29,18 @@ SAFE: dict[str, Any] = {
 def reading(**values: Any) -> dict[str, Any]:
     """A fake AI response: the safe one with some fields changed."""
     return {**SAFE, **values}
+
+
+def decision(**scores: Any) -> dict[str, Any]:
+    """A fake decision answer: each category at level 0 unless given (a level or a whole answer)."""
+    return {"answers": {key: _answer(scores.get(key, 0)) for key in HAZARDS}}
+
+
+def _answer(value: Any) -> Any:
+    if not isinstance(value, int):
+        return value
+    probabilities = {str(level): 0.96 if level == value else 0.01 for level in range(5)}
+    return {"type": "score", "score": value, "probabilities": probabilities, "confidence": 0.8}
 
 
 def add_engines(hass: HomeAssistant, *entity_ids: str) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import json
 import os
 from pathlib import Path
 import time
@@ -12,15 +13,20 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.components.camera import Image
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.template import Template
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 from custom_components.hazard_analysis.const import CONFIG_VERSION, DOMAIN
+from custom_components.hazard_analysis.diagnostics import async_get_config_entry_diagnostics
 from custom_components.hazard_analysis.monitor import HazardMonitor
+from custom_components.hazard_analysis.prompt import SCORE_FIELDS, TEXT_FIELDS, questions
 
-from .common import CAMERAS, ENGINE, FALLBACK, SAFE, add_engines, reading
+from .common import CAMERAS, DECISION, ENGINE, FALLBACK, SAFE, add_engines, decision, reading
 
 P = "hazard_monitor"
 
@@ -397,3 +403,429 @@ async def test_start_runs_first_analysis_then_unloads(hass: HomeAssistant, ai: F
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert len(ai.calls) == 1
+
+
+# --------------------------------------------------- separate text engine
+
+TEXT = "ai_task.writer"
+SNAPSHOTS = Path(__file__).parent / "snapshots"
+
+
+async def _analyze(hass: HomeAssistant, monitor: HazardMonitor) -> bool:
+    result = await monitor.async_analyze()
+    await hass.async_block_till_done()
+    return result
+
+
+async def test_default_payload_is_frozen(hass: HomeAssistant, ai: FakeAI) -> None:
+    """Without the new options: the single call of version 1.1, byte for byte."""
+    monitor = await _setup(hass)
+    for camera_id, name in zip(CAMERAS, ("North view", "South view"), strict=True):
+        hass.states.async_set(camera_id, "idle", {"friendly_name": name})
+    hass.states.async_set(
+        "sensor.workshop_pm10",
+        "31",
+        {"friendly_name": "Workshop PM10", "unit_of_measurement": "µg/m³", "device_class": "pm10"},
+    )
+    hass.states.async_set(
+        "binary_sensor.workshop_leak", "off", {"friendly_name": "Workshop leak", "device_class": "moisture"}
+    )
+    hass.states.async_set("sensor.door", "unavailable", {"friendly_name": "Door"})
+    monitor.env_sensors = ["sensor.workshop_pm10", "binary_sensor.workshop_leak", "sensor.door"]
+    monitor.area_description = " electronics lab "
+    hass.config.language = "it-IT"
+    assert await _analyze(hass, monitor)
+    assert ai.calls == [
+        {
+            "task_name": "Hazard analysis",
+            "entity_id": ENGINE,
+            "instructions": (SNAPSHOTS / "instructions_full.txt").read_text(encoding="utf-8"),
+            "structure": json.loads((SNAPSHOTS / "structure.json").read_text(encoding="utf-8")),
+            "attachments": [
+                {"media_content_id": f"media-source://camera/{c}", "media_content_type": "image/jpeg"} for c in CAMERAS
+            ],
+        }
+    ]
+    risk = hass.states.get(f"sensor.{P}_risk_level")
+    assert risk.attributes["category_engine"] == "ai_task"
+    assert "probabilities" not in hass.states.get(f"sensor.{P}_fire").attributes
+    assert monitor.text_engine == ENGINE and monitor.text_error is None
+
+
+async def test_text_engine(hass: HomeAssistant, ai: FakeAI) -> None:
+    monitor = await _setup(hass, text_ai_task_entity=TEXT)
+    ai.answers[ENGINE] = {key: reading(fire=3)[key] for key in SCORE_FIELDS}
+    ai.answers[TEXT] = {"summary": "Flames on the bench.", "recommendation": "Cut the power"}
+    assert await _analyze(hass, monitor)
+
+    assert [call["entity_id"] for call in ai.calls] == [ENGINE, TEXT]
+    assert tuple(ai.calls[0]["structure"]) == SCORE_FIELDS
+    assert tuple(ai.calls[1]["structure"]) == TEXT_FIELDS
+    assert "- **fire**: 3 (high)" in ai.calls[1]["instructions"]
+    assert ai.calls[0]["attachments"] == ai.calls[1]["attachments"]
+    assert _state(hass, f"sensor.{P}_fire") == "3"
+    assert _state(hass, f"sensor.{P}_summary") == "Flames on the bench."
+    assert (monitor.last_engine, monitor.text_engine) == (ENGINE, TEXT)
+
+    # The text call explains the new reading, not the level still held by the hysteresis.
+    ai.answers[ENGINE] = {key: SAFE[key] for key in SCORE_FIELDS}
+    await _analyze(hass, monitor)
+    assert "- **fire**: 0 (none)" in ai.calls[3]["instructions"]
+    assert _state(hass, f"sensor.{P}_fire") == "3"
+
+
+async def test_text_engine_equal_to_the_main_one(hass: HomeAssistant, ai: FakeAI) -> None:
+    monitor = await _setup(hass, text_ai_task_entity=ENGINE)
+    assert await _analyze(hass, monitor)
+    assert len(ai.calls) == 1 and "summary" in ai.calls[0]["structure"]
+
+
+async def test_fallback_answers_in_one_call(hass: HomeAssistant, ai: FakeAI) -> None:
+    monitor = await _setup(hass, text_ai_task_entity=TEXT, fallback_ai_task_entity=FALLBACK)
+    ai.answers |= {ENGINE: HomeAssistantError("down"), FALLBACK: reading(other=1, summary="From the fallback.")}
+    assert await _analyze(hass, monitor)
+    assert [call["entity_id"] for call in ai.calls] == [ENGINE, FALLBACK]
+    assert _state(hass, f"sensor.{P}_summary") == "From the fallback."
+    assert monitor.text_engine == FALLBACK
+
+
+@pytest.mark.parametrize("failure", ["hang", HomeAssistantError("down"), RuntimeError("bug"), {"summary": "Half"}])
+async def test_text_failure_keeps_the_levels(
+    hass: HomeAssistant, ai: FakeAI, caplog: pytest.LogCaptureFixture, failure: Any
+) -> None:
+    monitor = await _setup(hass, text_ai_task_entity=TEXT, fallback_ai_task_entity=FALLBACK)
+    ai.answers |= {ENGINE: reading(flood=2), TEXT: failure, FALLBACK: failure}
+    with patch("custom_components.hazard_analysis.monitor.ANALYSIS_TIMEOUT_S", 0.05):
+        assert await _analyze(hass, monitor)
+    assert [call["entity_id"] for call in ai.calls] == [ENGINE, TEXT, FALLBACK]
+    assert _state(hass, f"sensor.{P}_flood") == "2"
+    assert _state(hass, f"sensor.{P}_summary").startswith("Highest risk: flood, level 2 (medium).")
+    assert hass.states.get(f"sensor.{P}_recommendation").attributes["action_required"] is True
+    assert _state(hass, f"binary_sensor.{P}_problem") == "off"
+    assert monitor.text_engine is None
+    assert TEXT in monitor.diagnostics()["text_error"] and "(texts) failed" in caplog.text
+
+    ai.answers[FALLBACK] = {"summary": "From the fallback.", "recommendation": "Dry the floor"}
+    ai.answers[TEXT] = HomeAssistantError("down")
+    assert await _analyze(hass, monitor)
+    assert _state(hass, f"sensor.{P}_summary") == "From the fallback."
+    assert monitor.text_engine == FALLBACK
+
+
+# -------------------------------------------------------- decision engine
+
+
+class FakeDecision:
+    """A decision action, in a made-up domain."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.answer: Any = decision()
+        self.calls: list[dict[str, Any]] = []
+        domain, service = DECISION.split(".")
+        hass.services.async_register(domain, service, self._handle, supports_response=SupportsResponse.ONLY)
+
+    async def _handle(self, call: ServiceCall) -> dict[str, Any]:
+        self.calls.append(dict(call.data))
+        if self.answer == "hang":
+            await asyncio.sleep(3600)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+DECIDE = {"category_engine": "decision", "decision_action": DECISION}
+
+
+@pytest.fixture
+def decider(hass: HomeAssistant, ai: FakeAI) -> FakeDecision:
+    return FakeDecision(hass)
+
+
+async def test_decision_engine(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    monitor = await _setup(hass, **DECIDE)
+    decider.answer = decision(smoke=2)
+    assert await _analyze(hass, monitor)
+
+    assert ai.calls == [] and len(decider.calls) == 1
+    call = decider.calls[0]
+    assert set(call) == {"questions", "images", "state"}  # no model unless configured
+    assert call["images"] == CAMERAS
+    assert call["state"].index(f"1. {CAMERAS[0]}") < call["state"].index(f"2. {CAMERAS[1]}")
+    assert call["questions"] == questions() and len(call["questions"]) == 5
+    assert all(q["type"] == "score" and len(q["criteria"]) == 5 for q in call["questions"].values())
+
+    risk = hass.states.get(f"sensor.{P}_risk_level")
+    assert risk.state == "medium" and risk.attributes["category_engine"] == "decision"
+    assert hass.states.get(f"sensor.{P}_smoke").attributes["probabilities"] == [0.01, 0.01, 0.96, 0.01, 0.01]
+    assert _state(hass, f"sensor.{P}_confidence") == "8"
+    assert _state(hass, f"sensor.{P}_summary").startswith("Highest risk: smoke, level 2 (medium).")
+    assert (monitor.last_engine, monitor.text_engine, monitor.text_error) == (DECISION, None, None)
+    assert monitor.diagnostics()["probabilities"]["smoke"][2] == 0.96
+
+    # Stored and restored.
+    await hass.config_entries.async_reload(monitor.entry.entry_id)
+    await hass.async_block_till_done()
+    risk = hass.states.get(f"sensor.{P}_risk_level")
+    assert risk.state == "medium" and risk.attributes["category_engine"] == "decision"
+    assert monitor.entry.runtime_data.text_engine is None
+    assert "probabilities" in hass.states.get(f"sensor.{P}_smoke").attributes
+
+
+async def test_decision_model_and_text_engine(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    # The main AI Task entity does not score here, so it may write the texts.
+    monitor = await _setup(hass, **DECIDE, decision_model="custom-name", text_ai_task_entity=ENGINE)
+    decider.answer = decision(accident=3)
+    ai.answers[ENGINE] = {"summary": "A person on the floor.", "recommendation": "Help them"}
+    assert await _analyze(hass, monitor)
+    assert decider.calls[0]["model"] == "custom-name"
+    assert len(ai.calls) == 1 and tuple(ai.calls[0]["structure"]) == TEXT_FIELDS
+    assert "- **accident**: 3 (high)" in ai.calls[0]["instructions"]
+    assert _state(hass, f"sensor.{P}_summary") == "A person on the floor."
+    assert (monitor.last_engine, monitor.text_engine) == (DECISION, ENGINE)
+
+
+async def test_decision_state_survives_template_rendering(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision
+) -> None:
+    area = "lab {{ 1 + 1 }} {% endraw %} {# note #} {{ states.x"
+    rules = "Mine {{ 2 + 2 }} {%- endraw -%}\n\n[[area]]"
+    monitor = await _setup(
+        hass, **DECIDE, area_description=area, use_custom_prompt=True, custom_prompt=rules,
+        environment_sensors=["sensor.odd"],
+    )  # fmt: skip
+    hass.states.async_set("sensor.odd", "5", {"friendly_name": "Odd {{ 3 + 3 }}"})
+    assert await _analyze(hass, monitor)
+    rendered = Template(decider.calls[0]["state"], hass).async_render(parse_result=False)
+    for text in ("Mine {{ 2 + 2 }}", "lab {{ 1 + 1 }}", "{# note #}", "{{ states.x", "Odd {{ 3 + 3 }}"):
+        assert text in rendered
+    assert "raw %}" not in rendered.replace("{ % endraw %}", "").replace("{ %- endraw -%}", "")
+    assert "[[" not in rendered and "dark or tidy scene" in rendered
+
+
+@pytest.mark.parametrize(
+    "failure", ["hang", HomeAssistantError("camera down"), TypeError("bug"), {}, decision(fire={"score": None})]
+)
+async def test_decision_failure_falls_back(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, failure: Any
+) -> None:
+    monitor = await _setup(hass, **DECIDE, fallback_ai_task_entity=FALLBACK)
+    assert await _analyze(hass, monitor)
+    decider.answer = failure
+    ai.answers[FALLBACK] = reading(other=1, summary="From the fallback.")
+    with patch("custom_components.hazard_analysis.monitor.ANALYSIS_TIMEOUT_S", 0.05):
+        assert await _analyze(hass, monitor)
+    assert [call["entity_id"] for call in ai.calls] == [FALLBACK]
+    assert "summary" in ai.calls[0]["structure"]  # the complete call
+    risk = hass.states.get(f"sensor.{P}_risk_level")
+    assert risk.state == "low" and risk.attributes["category_engine"] == "ai_task"
+    assert _state(hass, f"sensor.{P}_summary") == "From the fallback."
+    assert "probabilities" not in hass.states.get(f"sensor.{P}_fire").attributes
+    assert monitor.last_error is None
+
+
+async def test_decision_failure_without_fallback(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    monitor = await _setup(hass, **DECIDE)
+    decider.answer = HomeAssistantError("down")
+    assert not await _analyze(hass, monitor)
+    assert ai.calls == []  # the idle main entity never receives the images
+    assert DECISION in monitor.last_error
+
+    hass.services.async_remove(*DECISION.split("."))
+    assert not await _analyze(hass, monitor)
+    assert _state(hass, f"binary_sensor.{P}_problem") == "on"
+
+
+async def test_decision_hysteresis_and_alerts(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    pushes = async_mock_service(hass, "notify", "mobile_app_phone")
+    monitor = await _setup(hass, **DECIDE, notify_services=["mobile_app_phone"])
+    decider.answer = decision(fire=4)
+    await _analyze(hass, monitor)
+    assert _state(hass, f"binary_sensor.{P}_hazard") == "on"
+    assert len(pushes) == 1 and pushes[0].data["title"].startswith("🚨")
+
+    decider.answer = decision()
+    await _analyze(hass, monitor)
+    assert _state(hass, f"sensor.{P}_fire") == "4" and monitor.deescalation_pending
+    await _analyze(hass, monitor)
+    assert _state(hass, f"sensor.{P}_fire") == "0"
+    assert len(pushes) == 2 and pushes[1].data["title"].startswith("✅")
+
+
+# ---------------------------------------------------------- custom prompt
+
+
+async def test_custom_prompt_reaches_every_call(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    prompt = {"use_custom_prompt": True, "custom_prompt": "My own rules."}
+    monitor = await _setup(hass, **prompt, text_ai_task_entity=TEXT)
+    ai.answers[TEXT] = {"summary": "A", "recommendation": "B"}
+    await _analyze(hass, monitor)
+    assert len(ai.calls) == 2
+    assert all(call["instructions"].startswith("My own rules.") for call in ai.calls)
+
+    with patch.object(HazardMonitor, "async_start"):
+        hass.config_entries.async_update_entry(monitor.entry, options={**prompt, **DECIDE})
+        await hass.async_block_till_done()
+    await _analyze(hass, monitor.entry.runtime_data)
+    assert decider.calls[0]["state"].startswith("My own rules.")
+    assert "Evidence only" not in decider.calls[0]["state"]
+
+
+async def test_custom_prompt_is_redacted(hass: HomeAssistant, ai: FakeAI) -> None:
+    monitor = await _setup(hass, use_custom_prompt=True, custom_prompt="My own rules.")
+    data = await async_get_config_entry_diagnostics(hass, monitor.entry)
+    assert "My own rules." not in str(data)
+
+
+# --------------------------------------------- cadence of the decision engine
+
+
+def _wait(monitor: HazardMonitor) -> timedelta:
+    return monitor.next_due() - monitor.last_attempt
+
+
+async def test_decision_schedule(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    hass.states.async_set("binary_sensor.area_occupancy", "off")
+    monitor = await _setup(hass, **DECIDE, occupancy_entity="binary_sensor.area_occupancy")
+    assert monitor.diagnostics()["cadence_profile"] == "decision"  # before any reading
+    await _analyze(hass, monitor)
+    assert _wait(monitor) == timedelta(minutes=10)
+    hass.states.async_set("binary_sensor.area_occupancy", "on")
+    assert _wait(monitor) == timedelta(minutes=2)
+    decider.answer = decision(flood=2)
+    await _analyze(hass, monitor)
+    assert _wait(monitor) == timedelta(minutes=1)
+
+
+async def test_decision_retry_keeps_the_profile(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    hass.states.async_set("binary_sensor.area_occupancy", "off")
+    monitor = await _setup(hass, **DECIDE, occupancy_entity="binary_sensor.area_occupancy")
+    await _analyze(hass, monitor)
+    decider.answer = HomeAssistantError("down")
+    assert not await _analyze(hass, monitor)
+    assert _wait(monitor) == timedelta(minutes=2)
+
+
+async def test_decision_switched_on_after_ai_task_readings(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision
+) -> None:
+    monitor = await _setup(hass)
+    await _analyze(hass, monitor)
+    assert monitor.diagnostics()["cadence_profile"] == "ai_task"
+    with patch.object(HazardMonitor, "async_start"):
+        hass.config_entries.async_update_entry(monitor.entry, options=DECIDE)
+        await hass.async_block_till_done()
+    assert monitor.entry.runtime_data.diagnostics()["cadence_profile"] == "decision"
+
+
+@pytest.mark.parametrize(("options", "minutes"), [({}, 10), (DECIDE, 2)])
+async def test_occupancy_cooldown(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer, options: dict[str, Any], minutes: int
+) -> None:
+    occupancy = "binary_sensor.area_occupancy"
+    hass.states.async_set(occupancy, "off")
+    monitor = await _setup(hass, **options, occupancy_entity=occupancy)
+    monitor._unsubs.append(async_track_state_change_event(hass, [occupancy], monitor._on_occupancy))
+    await _analyze(hass, monitor)
+    calls = decider.calls if options else ai.calls
+
+    async def enter() -> None:
+        hass.states.async_set(occupancy, "off")
+        hass.states.async_set(occupancy, "on")
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    freezer.tick(timedelta(minutes=minutes, seconds=-5))
+    await enter()
+    assert len(calls) == 1
+    freezer.tick(timedelta(seconds=10))
+    await enter()
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("options", "minutes"), [({}, 90), (DECIDE, 15)])
+async def test_problem_when_stale(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer, options: dict[str, Any], minutes: int
+) -> None:
+    monitor = await _setup(hass, **options)
+    await _analyze(hass, monitor)
+    with patch.object(HazardMonitor, "schedule"):  # no new analysis starts
+        freezer.tick(timedelta(minutes=minutes, seconds=-5))
+        monitor._on_tick()
+        await hass.async_block_till_done()
+        assert _state(hass, f"binary_sensor.{P}_problem") == "off"
+        freezer.tick(timedelta(seconds=10))
+        monitor._on_tick()
+        await hass.async_block_till_done()
+        assert _state(hass, f"binary_sensor.{P}_problem") == "on"
+    await _analyze(hass, monitor)
+    assert _state(hass, f"binary_sensor.{P}_problem") == "off"
+
+
+async def test_fallback_uses_the_ai_task_cadence(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    monitor = await _setup(hass, **DECIDE, fallback_ai_task_entity=FALLBACK)
+    ai.answers[FALLBACK] = SAFE
+    decider.answer = HomeAssistantError("down")
+    await _analyze(hass, monitor)
+    assert monitor.diagnostics()["cadence_profile"] == "ai_task"
+    assert _wait(monitor) == timedelta(minutes=15)
+
+    with patch.object(HazardMonitor, "async_start"):
+        await hass.config_entries.async_reload(monitor.entry.entry_id)
+        await hass.async_block_till_done()
+    monitor = monitor.entry.runtime_data
+    assert _wait(monitor) == timedelta(minutes=15)  # remembered after a restart
+
+    decider.answer = decision()
+    await _analyze(hass, monitor)
+    assert monitor.diagnostics()["cadence_profile"] == "decision"
+    assert _wait(monitor) == timedelta(minutes=2)
+
+
+# ------------------------------------------------ evidence on rising risk
+
+
+@pytest.mark.parametrize("options", [{}, DECIDE])
+async def test_evidence_only_when_the_risk_rises(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, dirs: Path, options: dict[str, Any]
+) -> None:
+    monitor = await _setup(hass, **options, save_evidence=True)
+    with patch.object(HazardMonitor, "_async_save_evidence", AsyncMock()) as save:
+
+        async def step(level: int, stored: int, saved: bool) -> None:
+            save.reset_mock()
+            ai.answers[ENGINE] = reading(fire=level)
+            decider.answer = decision(fire=level)
+            assert await _analyze(hass, monitor)
+            assert monitor.max_level == stored
+            assert [call.args for call in save.await_args_list] == ([(stored,)] if saved else [])
+
+        await step(0, 0, False)
+        await step(3, 3, True)
+        await step(3, 3, False)
+        await step(4, 4, True)
+        await step(4, 4, False)
+        await step(2, 4, False)  # lower reading, waiting for confirmation
+        await step(2, 2, False)  # confirmed
+        await step(3, 3, True)
+        await step(2, 3, False)
+        await step(3, 3, False)  # the stored level never went down
+        await step(4, 4, True)
+        await step(3, 4, False)
+        await step(3, 3, False)
+
+
+async def test_no_evidence_after_a_restart_at_the_same_level(hass: HomeAssistant, ai: FakeAI, dirs: Path) -> None:
+    monitor = await _setup(hass, save_evidence=True)
+    ai.answers[ENGINE] = reading(fire=3)
+    save = AsyncMock()
+    with (
+        patch.object(HazardMonitor, "_async_save_evidence", save),
+        patch.object(HazardMonitor, "async_start"),
+    ):
+        await _analyze(hass, monitor)
+        assert save.await_count == 1
+        await hass.config_entries.async_reload(monitor.entry.entry_id)
+        await hass.async_block_till_done()
+        restarted = monitor.entry.runtime_data
+        assert restarted is not monitor and restarted.max_level == 3
+        await _analyze(hass, restarted)
+        assert save.await_count == 1

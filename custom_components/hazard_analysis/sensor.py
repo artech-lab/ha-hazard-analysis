@@ -35,13 +35,21 @@ def _level(key: str) -> Callable[[HazardMonitor], Any]:
     return lambda m: m.levels[key]
 
 
+def _probabilities(key: str) -> Callable[[HazardMonitor], dict[str, Any] | None]:
+    return lambda m: {"probabilities": list(m.probabilities[key])} if key in m.probabilities else None
+
+
 SENSORS: tuple[HazardSensorDescription, ...] = (
     HazardSensorDescription(
         key="risk_level",
         device_class=SensorDeviceClass.ENUM,
         options=list(LEVELS),
         value_fn=lambda m: m.risk_level,
-        attributes_fn=lambda m: {"level": m.max_level, "levels": dict(m.levels)},
+        attributes_fn=lambda m: {
+            "level": m.max_level,
+            "levels": dict(m.levels),
+            "category_engine": m.category_engine,
+        },
     ),
     *(
         HazardSensorDescription(
@@ -49,6 +57,7 @@ SENSORS: tuple[HazardSensorDescription, ...] = (
             state_class=SensorStateClass.MEASUREMENT,
             suggested_display_precision=0,
             value_fn=_level(key),
+            attributes_fn=_probabilities(key),
         )
         for key in HAZARDS
     ),
@@ -83,6 +92,7 @@ SENSORS: tuple[HazardSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
         value_fn=lambda m: m.last_engine,
+        attributes_fn=lambda m: {"text_engine": m.text_engine},
     ),
 )
 

@@ -1,0 +1,74 @@
+{
+ "fire": {
+  "description": "Fire hazard level: 0=none, 1=low, 2=medium, 3=high, 4=critical",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "smoke": {
+  "description": "Smoke hazard level: 0=none, 1=low, 2=medium, 3=high, 4=critical",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "flood": {
+  "description": "Flood hazard level: 0=none, 1=low, 2=medium, 3=high, 4=critical",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "accident": {
+  "description": "Accident hazard level: 0=none, 1=low, 2=medium, 3=high, 4=critical",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "other": {
+  "description": "Other hazard level: 0=none, 1=low, 2=medium, 3=high, 4=critical",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "confidence": {
+  "description": "Clarity of the evidence, from 1 (very uncertain) to 10 (certain)",
+  "required": true,
+  "selector": {
+   "number": {
+    "mode": "box"
+   }
+  }
+ },
+ "summary": {
+  "description": "Brief factual justification of the scores (max 250 characters)",
+  "required": true,
+  "selector": {
+   "text": {
+    "multiline": true
+   }
+  }
+ },
+ "recommendation": {
+  "description": "Short corrective action (max 200 characters), or the exact no-action phrase",
+  "required": true,
+  "selector": {
+   "text": {
+    "multiline": true
+   }
+  }
+ }
+}

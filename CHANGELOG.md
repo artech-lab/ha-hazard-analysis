@@ -6,10 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+Until you change the options the analysis stays the same: single AI call, same prompt, same entities. Only the evidence
+snapshots change (see *Changed*).
+
+### Added
+
+- **Separate engines**: an optional second AI Task entity writes the summary and the recommended action.
+- **Decision engine**: the categories can be scored by any action that answers scored questions about images. The
+  probability of each level is an attribute of the category sensors.
+- **Faster schedule for the decision engine**: every 1–10 minutes instead of 1–60, with its own retry, occupancy and
+  problem sensor times. The AI Task schedule is unchanged, and also applies while the fallback replaces it.
+- **Custom prompt**: edit the rules given to the AI; scale and output format stay protected.
+- Attributes `category_engine` (risk level) and `text_engine` (AI engine).
+- README badge with the downloads of the latest release.
+
 ### Changed
 
+- **Behaviour change**: evidence snapshots are saved only when the risk rises to high or critical, once per rise, instead
+  of at every high or critical reading.
+- The options form groups the engines and the prompt in two sections.
+- The card hides the confidence bar when the levels come from a decision engine.
 - Every release now includes `hazard_analysis.zip`, and HACS installs from it (the default branch is no longer
   offered). HACS can now show how many times the integration has been downloaded.
+
+### Note
+
+- Levels obtained with different engines or prompts may not be comparable.
 
 ## [1.1.0] - 2026-11-25
 
