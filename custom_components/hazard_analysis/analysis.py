@@ -16,6 +16,7 @@ from typing import Any
 from .const import (
     ALERT_LEVEL,
     CADENCE_AI_TASK,
+    CADENCE_TEXTS,
     DECISION_THRESHOLD,
     HAZARDS,
     LEVELS,
@@ -194,6 +195,20 @@ def cadence_minutes(
     table = profile.active if active else profile.idle
     minutes = table[max(0, min(MAX_LEVEL, level))]
     return min(minutes, profile.retry) if last_failed else minutes
+
+
+def texts_due(level: int, asked: int | None, elapsed: float, active: bool, last_failed: bool = False) -> bool:
+    """Whether the text engine has to explain the last decision.
+
+    ``asked`` is the highest level of the previous call (``None``: never called)
+    and ``elapsed`` the minutes since it ended. Level 0 needs no explanation; a
+    rise is explained at once, anything else at the cadence of its level.
+    """
+    if level <= 0:
+        return False
+    if asked is None or level > asked:
+        return True
+    return elapsed >= cadence_minutes(level, active, last_failed, CADENCE_TEXTS)
 
 
 def level_name(level: int) -> str:

@@ -14,6 +14,7 @@ from custom_components.hazard_analysis.analysis import (
     parse_scores,
     parse_texts,
     should_save_evidence,
+    texts_due,
 )
 from custom_components.hazard_analysis.const import CADENCE_AI_TASK, CADENCE_DECISION, HAZARDS
 from custom_components.hazard_analysis.prompt import (
@@ -320,3 +321,23 @@ def test_decision_state() -> None:
     assert custom.startswith("Mine.") and "Evidence only" not in custom
     assert "1. A\n2. B" in custom and "a workshop" in custom and "Workshop PM10" in custom
     assert "dark or tidy scene is not a hazard" in custom
+
+
+@pytest.mark.parametrize(
+    ("level", "asked", "elapsed", "active", "failed", "due"),
+    [
+        (0, None, 999, True, False, False),  # nothing to explain
+        (0, 4, 999, True, True, False),
+        (1, None, 0, True, False, True),  # never called
+        (2, 1, 0, True, False, True),  # rise
+        (1, 1, 9, True, False, False),
+        (1, 1, 10, True, False, True),
+        (1, 1, 10, False, False, False),
+        (1, 1, 30, False, False, True),
+        (1, 4, 2, True, False, False),  # a fall waits
+        (1, 1, 5, False, True, True),  # retry after a failure
+        (4, 4, 1, False, False, True),
+    ],
+)
+def test_texts_due(level: int, asked: int | None, elapsed: float, active: bool, failed: bool, due: bool) -> None:
+    assert texts_due(level, asked, elapsed, active, failed) is due

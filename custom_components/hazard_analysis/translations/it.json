@@ -76,7 +76,7 @@
               "fallback_ai_task_entity": "Usata quando un altro motore non è disponibile, va in errore o non risponde entro 3 minuti. È l'unica che può sostituire il motore decisionale: per questo puoi sceglierla anche uguale all'entità principale.",
               "decision_action": "Per il motore decisionale: un'azione che risponde a domande a livelli sulle immagini, nella forma dominio.azione.",
               "decision_model": "Passato all'azione decisionale solo se compilato.",
-              "text_ai_task_entity": "Scrive la sintesi e l'azione consigliata con una seconda chiamata. Vuoto: li scrive il motore generativo nella sua unica chiamata; con il motore decisionale, l'integrazione."
+              "text_ai_task_entity": "Scrive la sintesi e l'azione consigliata con una seconda chiamata. Vuoto: li scrive il motore generativo nella sua unica chiamata; con il motore decisionale, l'integrazione. Dopo il motore decisionale segue tempi propri e non è chiamato quando tutti i livelli sono 0."
             }
           },
           "prompt": {

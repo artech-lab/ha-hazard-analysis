@@ -76,7 +76,7 @@
               "fallback_ai_task_entity": "Used when another engine is unavailable, fails or does not answer within 3 minutes. It is the only one that can replace the decision engine: choose it for that purpose even if it is the main entity.",
               "decision_action": "For the decision engine: an action that answers scored questions about images, as domain.action.",
               "decision_model": "Passed to the decision action only if filled in.",
-              "text_ai_task_entity": "Writes the summary and the recommended action in a second call. Empty: the generative engine writes them in its only call; with the decision engine, the integration does."
+              "text_ai_task_entity": "Writes the summary and the recommended action in a second call. Empty: the generative engine writes them in its only call; with the decision engine, the integration does. After the decision engine it has its own schedule and is not called when every level is 0."
             }
           },
           "prompt": {

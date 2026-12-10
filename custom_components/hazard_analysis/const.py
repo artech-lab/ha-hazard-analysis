@@ -83,6 +83,16 @@ CADENCE_DECISION: Final = CadenceProfile(
     retry=2,
     stale=15,
 )
+# How often the text engine is called after a decision engine, by its own clock:
+# never at level 0, at once when the risk rises. Only "active", "idle" and "retry" apply.
+CADENCE_TEXTS: Final = CadenceProfile(
+    name="texts",
+    active=(15, 10, 5, 2, 1),
+    idle=(60, 30, 5, 2, 1),
+    occupancy_cooldown=10,
+    retry=5,
+    stale=90,
+)
 STARTUP_DELAY_S: Final = 30
 
 # ------------------------------------------------------------------- engine

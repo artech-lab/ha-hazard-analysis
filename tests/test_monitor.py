@@ -577,11 +577,121 @@ async def test_decision_model_and_text_engine(hass: HomeAssistant, ai: FakeAI, d
     decider.answer = decision(accident=3)
     ai.answers[ENGINE] = {"summary": "A person on the floor.", "recommendation": "Help them"}
     assert await _analyze(hass, monitor)
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert decider.calls[0]["model"] == "custom-name"
     assert len(ai.calls) == 1 and tuple(ai.calls[0]["structure"]) == TEXT_FIELDS
     assert "- **accident**: 3 (high)" in ai.calls[0]["instructions"]
     assert _state(hass, f"sensor.{P}_summary") == "A person on the floor."
     assert (monitor.last_engine, monitor.text_engine) == (DECISION, ENGINE)
+
+
+DECIDE_TEXTS = {**DECIDE, "text_ai_task_entity": TEXT}
+WRITTEN = {"summary": "Haze near the bench.", "recommendation": "Ventilate"}
+
+
+async def _tick(hass: HomeAssistant, monitor: HazardMonitor, freezer, minutes: float = 0) -> None:
+    """One periodic analysis, with the texts that follow it."""
+    freezer.tick(timedelta(minutes=minutes))
+    assert await monitor.async_analyze("periodic")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+async def test_texts_follow_their_own_schedule(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer) -> None:
+    monitor = await _setup(hass, **DECIDE_TEXTS)
+    ai.answers[TEXT] = WRITTEN
+    await _tick(hass, monitor, freezer)
+    await _tick(hass, monitor, freezer, 60)
+    await monitor.async_analyze("manual")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert ai.calls == []  # every level is 0
+    assert _state(hass, f"sensor.{P}_summary") == "The area looks clear."
+
+    decider.answer = decision(smoke=1)
+    await _tick(hass, monitor, freezer, 2)
+    assert len(ai.calls) == 1
+    assert _state(hass, f"sensor.{P}_summary") == WRITTEN["summary"]
+    await _tick(hass, monitor, freezer, 2)  # same levels: the texts stay, without a call
+    assert len(ai.calls) == 1 and monitor.text_engine == TEXT
+    assert _state(hass, f"sensor.{P}_summary") == WRITTEN["summary"]
+    await _tick(hass, monitor, freezer, 8)
+    assert len(ai.calls) == 2
+
+    decider.answer = decision(smoke=1, other=1)  # other levels, no rise: standard text until it is time
+    await _tick(hass, monitor, freezer, 2)
+    assert len(ai.calls) == 2 and monitor.text_engine is None
+    assert _state(hass, f"sensor.{P}_summary").startswith("Highest risk: smoke")
+
+    decider.answer = decision(smoke=2)  # a rise does not wait
+    await _tick(hass, monitor, freezer, 1)
+    assert len(ai.calls) == 3
+    assert len(decider.calls) == 8
+    await monitor.async_analyze("manual")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(ai.calls) == 4
+
+
+async def test_slow_texts_do_not_delay_levels_and_alerts(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer
+) -> None:
+    pushes = async_mock_service(hass, "notify", "mobile_app_phone")
+    monitor = await _setup(hass, **DECIDE_TEXTS, notify_services=["mobile_app_phone"])
+    ai.answers[TEXT] = "hang"
+    decider.answer = decision(smoke=1)
+    assert await monitor.async_analyze("periodic")
+    await hass.async_block_till_done()
+    assert not monitor.running and len(ai.calls) == 1
+    assert _state(hass, f"sensor.{P}_smoke") == "1"
+
+    decider.answer = decision(fire=4)
+    assert await monitor.async_analyze("periodic")
+    await hass.async_block_till_done()
+    assert _state(hass, f"sensor.{P}_fire") == "4"
+    assert len(pushes) == 1 and "fire" in pushes[0].data["message"]
+    assert len(ai.calls) == 1  # one text call at a time
+    await monitor.async_stop()
+
+
+async def test_texts_about_an_old_scene_are_dropped(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer
+) -> None:
+    monitor = await _setup(hass, **DECIDE_TEXTS)
+    old, new = ({"summary": "Old scene.", "recommendation": "A"}, {"summary": "New scene.", "recommendation": "B"})
+    release = asyncio.Event()
+    shown: list[str | None] = []
+
+    async def write(_engine: str, levels: dict[str, int]) -> dict[str, Any]:
+        if levels["smoke"]:
+            await release.wait()
+            return {**old, "action_required": True}
+        shown.append(monitor.summary)
+        return {**new, "action_required": True}
+
+    with patch.object(monitor, "_async_texts", write):
+        decider.answer = decision(smoke=1)
+        assert await monitor.async_analyze("periodic")
+        decider.answer = decision(fire=3)
+        assert await monitor.async_analyze("periodic")
+        release.set()
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert shown and shown[0].startswith("Highest risk: fire")  # "Old scene." never appeared
+    assert _state(hass, f"sensor.{P}_summary") == "New scene."
+
+
+async def test_failed_texts_after_a_decision_are_retried(
+    hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer
+) -> None:
+    monitor = await _setup(hass, **DECIDE_TEXTS)
+    ai.answers[TEXT] = HomeAssistantError("down")
+    decider.answer = decision(smoke=1)
+    await _tick(hass, monitor, freezer)
+    assert monitor.last_error is None and TEXT in monitor.text_error
+    assert _state(hass, f"sensor.{P}_summary").startswith("Highest risk: smoke")
+    ai.answers[TEXT] = WRITTEN
+    await _tick(hass, monitor, freezer, 2)
+    assert len(ai.calls) == 1
+    await _tick(hass, monitor, freezer, 3)
+    assert len(ai.calls) == 2 and monitor.text_error is None
+    assert _state(hass, f"sensor.{P}_summary") == WRITTEN["summary"]
 
 
 async def test_decision_state_survives_template_rendering(

@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Iterable
 from dataclasses import replace
 from datetime import datetime, timedelta
 import logging
+import math
 from pathlib import Path
 import re
 import tempfile
@@ -58,6 +59,7 @@ from .analysis import (
     parse_scores,
     parse_texts,
     should_save_evidence,
+    texts_due,
 )
 from .const import (
     ALERT_LEVEL,
@@ -208,6 +210,10 @@ class HazardMonitor:
         self.fell_back = False  # the last reading replaced a failed decision engine
         self.text_engine: str | None = None  # None: texts written by the integration
         self.text_error: str | None = None
+        # Text engine after a decision engine: it has its own schedule.
+        self.text_levels: dict[str, int] | None = None  # explained by the current AI texts
+        self.text_asked: int | None = None  # highest level of the last call
+        self.last_texts: datetime | None = None  # end of the last call
         self.probabilities: dict[str, list[float]] = {}
         self.alert_state = "clear"
         self.monitoring = True
@@ -216,6 +222,8 @@ class HazardMonitor:
         self._lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self._task: asyncio.Task | None = None
+        self._text_task: asyncio.Task | None = None
+        self._text_target: dict[str, int] | None = None  # last decision, for the text engine
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
 
     # ---------------------------------------------------------------- lifecycle
@@ -245,6 +253,9 @@ class HazardMonitor:
         self.fell_back = bool(data.get("fell_back", False))
         self.text_engine = data.get("text_engine", self.last_engine)
         self.text_error = data.get("text_error")
+        self.text_levels = data.get("text_levels")
+        self.text_asked = data.get("text_asked")
+        self.last_texts = _from_iso(data.get("last_texts"))
         self.probabilities = dict(data.get("probabilities") or {})
         self.alert_state = data.get("alert_state", "clear")
         self.monitoring = bool(data.get("monitoring", True))
@@ -268,8 +279,9 @@ class HazardMonitor:
         """Stop listening and save."""
         while self._unsubs:
             self._unsubs.pop()()
-        if self._task and not self._task.done():
-            self._task.cancel()
+        for task in (self._task, self._text_task):
+            if task and not task.done():
+                task.cancel()
         await self._store.async_save(self._as_storage())
 
     # --------------------------------------------------------------- schedule
@@ -479,14 +491,78 @@ class HazardMonitor:
                 return reading, engine
         return None
 
+    async def _async_ask_texts(self, levels: dict[str, int], errors: list[str]) -> tuple[dict[str, Any], str] | None:
+        """Texts and name of the first text engine that answers."""
+        for engine in dict.fromkeys(filter(None, (self.text_ai_task, self.fallback_engine))):
+            texts = await self._async_try("texts", engine, self._async_texts(engine, levels), errors)
+            if texts is not None:
+                return texts, engine
+        return None
+
+    def _standard_texts(self, reading: Reading) -> Reading:
+        return replace(reading, **notify_text.report(self.hass.config.language, reading.levels))
+
     async def _async_add_texts(self, reading: Reading, errors: list[str]) -> tuple[Reading, str | None]:
         """Complete a reading that has only the levels, with the engine that wrote the texts; never fails."""
-        if self.text_ai_task:
-            for engine in dict.fromkeys(filter(None, (self.text_ai_task, self.fallback_engine))):
-                call = self._async_texts(engine, reading.levels)
-                if (texts := await self._async_try("texts", engine, call, errors)) is not None:
-                    return replace(reading, **texts), engine
-        return replace(reading, **notify_text.report(self.hass.config.language, reading.levels)), None
+        if self.text_ai_task and (result := await self._async_ask_texts(reading.levels, errors)) is not None:
+            return replace(reading, **result[0]), result[1]
+        return self._standard_texts(reading), None
+
+    # ---------------------------------------- texts after a decision engine
+
+    def _interim_texts(self, reading: Reading) -> tuple[Reading, str | None]:
+        """Texts of a decision that does not wait for the text engine.
+
+        The AI texts stay while they explain the same levels; otherwise, and
+        always when every level is 0, the integration writes standard ones.
+        """
+        if reading.max_level and self.text_engine and reading.levels == self.text_levels:
+            kept = replace(
+                reading,
+                summary=self.summary or "",
+                recommendation=self.recommendation or "",
+                action_required=self.action_required,
+            )
+            return kept, self.text_engine
+        return self._standard_texts(reading), None
+
+    def _texts_due(self) -> bool:
+        if self._text_target is None:
+            return False
+        elapsed = (dt_util.utcnow() - self.last_texts).total_seconds() / 60 if self.last_texts else math.inf
+        level = max(self._text_target.values())
+        failed = self.text_error is not None and self.text_engine is None  # not even the fallback answered
+        return texts_due(level, self.text_asked, elapsed, self.is_active(), failed)
+
+    @callback
+    def _start_texts(self, force: bool) -> None:
+        """Call the text engine in the background, if it is time to."""
+        if self._text_target is None or (self._text_task and not self._text_task.done()):
+            return
+        if self._texts_due() or (force and any(self._text_target.values())):
+            self._text_task = self.entry.async_create_background_task(
+                self.hass, self._async_update_texts(self._text_target), f"{DOMAIN} texts {self.entry.entry_id}"
+            )
+
+    async def _async_update_texts(self, levels: dict[str, int]) -> None:
+        while True:
+            errors: list[str] = []
+            result = await self._async_ask_texts(levels, errors)
+            self.text_asked = max(levels.values())
+            self.last_texts = dt_util.utcnow()
+            self.text_error = "; ".join(errors) or None
+            # The scene may have changed in the meantime: texts about other levels are dropped.
+            if result is not None and levels == self._text_target:
+                texts, self.text_engine = result
+                self.text_levels = dict(levels)
+                self.summary = texts["summary"]
+                self.recommendation = texts["recommendation"]
+                self.action_required = texts["action_required"]
+            self._save()
+            self._notify()
+            if self._text_target is None or not self._texts_due():
+                return
+            levels = self._text_target  # the risk rose during the call
 
     async def async_analyze(self, reason: str = "manual") -> bool:
         """Run one analysis. Returns ``True`` on success; never raises."""
@@ -504,7 +580,8 @@ class HazardMonitor:
                 if result is not None:
                     reading, engine = result
                     text_engine: str | None = engine
-                    if self._needs_texts(engine):
+                    texts_later = self.text_ai_task is not None and engine == self.decision_action
+                    if self._needs_texts(engine) and not texts_later:
                         reading, text_engine = await self._async_add_texts(reading, text_errors)
             finally:
                 self.running = False
@@ -521,10 +598,24 @@ class HazardMonitor:
             self.last_engine = engine
             self.category_engine = ENGINE_DECISION if engine == self.decision_action else ENGINE_AI_TASK
             self.fell_back = self.decision_action is not None and engine != self.decision_action
+            if texts_later:
+                # The levels do not wait for the text engine, which follows its own schedule.
+                self._text_target = dict(reading.levels)
+                reading, text_engine = self._interim_texts(reading)
+                if not reading.max_level:
+                    self.text_error = None
+            else:
+                self._text_target = None
+                self.text_error = "; ".join(text_errors) or None
+                if text_engine:
+                    self.text_levels = dict(reading.levels)
+                    self.text_asked = reading.max_level
+                    self.last_texts = self.last_attempt
             self.text_engine = text_engine
-            self.text_error = "; ".join(text_errors) or None
             self.probabilities = reading.probabilities
             await self._async_apply(reading)
+            if texts_later:
+                self._start_texts(force=reason == "manual")
             return True
 
     async def _async_apply(self, reading: Reading) -> None:
@@ -644,6 +735,9 @@ class HazardMonitor:
             "fell_back": self.fell_back,
             "text_engine": self.text_engine,
             "text_error": self.text_error,
+            "text_levels": self.text_levels,
+            "text_asked": self.text_asked,
+            "last_texts": _iso(self.last_texts),
             "probabilities": self.probabilities,
             "alert_state": self.alert_state,
             "monitoring": self.monitoring,

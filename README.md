@@ -166,7 +166,7 @@ roles:
 | Generative (AI Task) | empty | One call returns levels, confidence, summary and recommended action (default). |
 | Generative (AI Task) | another entity | The main entity assigns the levels, then the text engine explains them. |
 | Decision | empty | The decision engine assigns the levels; the integration writes a short standard text. |
-| Decision | an entity | The decision engine assigns the levels, then the text engine explains them. |
+| Decision | an entity | The decision engine assigns the levels; the text engine explains them afterwards, [on its own schedule](#text-engine-after-the-decision-engine). |
 
 If the text engine fails, the fallback entity is tried, then the standard text: the levels are applied in any case.
 
@@ -181,6 +181,8 @@ with all the cameras and five questions, one per category, whose five levels are
 - The card hides the confidence bar: the value says how sure the engine is, not how clear the evidence is. The sensor
   remains.
 - Without a text engine the summary only lists the levels.
+- With one, levels, card and alerts do not wait for it: they start with the same standard text, then the summary and the
+  recommended action are updated. Alerts are not sent again.
 - If it fails, only the **fallback AI Task entity** answers, with a complete call. To use the main entity, select it as
   the fallback too.
 
@@ -222,6 +224,21 @@ Minutes between two analyses, by the current highest level. *Active* means occup
 While the fallback AI Task entity stands in for a failed decision engine, the AI Task values apply, until the decision
 engine answers again.
 
+### Text engine after the decision engine
+
+To keep the load low, a text engine that follows the decision engine is not called at every analysis:
+
+| Level | Active | Idle |
+| --- | --- | --- |
+| none (0) | never | never |
+| low (1) | 10 | 30 |
+| medium (2) | 5 | 5 |
+| high (3) | 2 | 2 |
+| critical (4) | 1 | 1 |
+
+These are the minimum minutes from the end of the previous call, checked after each decision. When the highest level
+rises above the last one explained, and when you press the refresh button with a risk present, it is called at once.
+
 ## Scoring
 
 | Level | Label | Meaning |
@@ -258,7 +275,7 @@ corroboration only. Confidence measures how clear the evidence is, not how safe 
   in the Media folder `hazard_analysis` stay there, visible to every user, until they expire with the new
   retention; delete them by hand to remove them earlier.
 - **Other images** — push notifications link to the live camera image through the authenticated camera proxy.
-  Every selected engine receives the camera images at every analysis: main, fallback, text and decision engine (see
+  Every engine that is called receives the camera images: main, fallback, text and decision engine (see
   [Requirements](#requirements)).
 
 ## Troubleshooting

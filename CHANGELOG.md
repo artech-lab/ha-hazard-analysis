@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
+### Changed
+
+These changes apply only when a decision engine scores the categories and a text engine writes the texts:
+
+- **Fewer AI Task calls**: the text engine is no longer called when every level is 0. Above 0 it has its own schedule,
+  separate from the decision engine: at once when the risk rises, then every 10 (30 when idle), 5, 2 or 1 minutes at
+  level low, medium, high or critical. The refresh button calls it at any level above 0.
+- **Behaviour change**: levels, card and alerts are updated as soon as the decision engine answers. The text engine runs
+  afterwards and then updates the summary and the recommended action; until then they contain the standard text, and so
+  do the alerts.
+
 ## [1.2.1] - 2026-12-09
 
 ### Fixed
