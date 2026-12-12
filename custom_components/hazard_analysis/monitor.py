@@ -54,6 +54,7 @@ from .analysis import (
     apply_hysteresis,
     cadence_minutes,
     level_name,
+    next_calm,
     parse_decision,
     parse_reading,
     parse_scores,
@@ -217,6 +218,7 @@ class HazardMonitor:
         self.probabilities: dict[str, list[float]] = {}
         self.alert_state = "clear"
         self.monitoring = True
+        self.calm = 0  # analyses in a row with unchanged levels: they slow down the decision engine
 
         self.running = False
         self._lock = asyncio.Lock()
@@ -259,6 +261,7 @@ class HazardMonitor:
         self.probabilities = dict(data.get("probabilities") or {})
         self.alert_state = data.get("alert_state", "clear")
         self.monitoring = bool(data.get("monitoring", True))
+        self.calm = int(data.get("calm", 0))
         self.used_evidence_dirs = set(data.get("evidence_dirs") or [])
 
     @callback
@@ -322,7 +325,7 @@ class HazardMonitor:
         if self.last_attempt is None:
             return None
         failed = self.last_error is not None
-        minutes = cadence_minutes(self.max_level, self.is_active(), failed, self.cadence)
+        minutes = cadence_minutes(self.max_level, self.is_active(), failed, self.cadence, self.calm)
         return self.last_attempt + timedelta(minutes=minutes)
 
     @property
@@ -350,6 +353,8 @@ class HazardMonitor:
         if not self.monitoring or self.running or new is None or new.state != STATE_ON:
             return
         cooldown = timedelta(minutes=self.cadence.occupancy_cooldown)
+        self.calm = 0  # someone came in: back to the fastest schedule
+        self._save()
         if self.last_attempt and dt_util.utcnow() - self.last_attempt < cooldown:
             return
         self.schedule("occupancy")
@@ -620,9 +625,11 @@ class HazardMonitor:
 
     async def _async_apply(self, reading: Reading) -> None:
         previous_max = self.max_level
+        previous = dict(self.levels)
         write, self.deescalation_pending = apply_hysteresis(self.max_level, reading, self.deescalation_pending)
         if write:
             self.levels = dict(reading.levels)
+        self.calm = next_calm(self.calm, previous, self.levels, self.deescalation_pending)
         self.confidence = reading.confidence
         self.summary = reading.summary
         self.recommendation = reading.recommendation
@@ -741,6 +748,7 @@ class HazardMonitor:
             "probabilities": self.probabilities,
             "alert_state": self.alert_state,
             "monitoring": self.monitoring,
+            "calm": self.calm,
             "evidence_dirs": sorted(self.used_evidence_dirs),
         }
 

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-12
+
+### Changed
+
+These changes apply only when a decision engine scores the categories:
+
+- **Lower energy use while the scene is calm**: at levels none and low, the wait between two analyses doubles after every
+  analysis that leaves all the levels unchanged: at level none 4, 8, 16 minutes when active and 8, 16, 32, 60 when idle;
+  at level low 2, 4, 8 and 4, 8, 16, 30. Any change of a level, a lower reading waiting for its confirmation and the
+  occupancy sensor turning on start again from the first value. From medium up it stays 1 minute.
+- **Behaviour change**: at level none the first wait is 4 minutes instead of 2 (8 instead of 10 when idle), and a new
+  risk can be seen up to 16 minutes later (60 when idle).
+- The problem sensor turns on after 75 minutes without a successful analysis instead of 15, above the longest wait.
+
 ## [1.3.0] - 2026-12-10
 
 ### Changed

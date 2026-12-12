@@ -798,10 +798,43 @@ async def test_decision_schedule(hass: HomeAssistant, ai: FakeAI, decider: FakeD
     monitor = await _setup(hass, **DECIDE, occupancy_entity="binary_sensor.area_occupancy")
     assert monitor.diagnostics()["cadence_profile"] == "decision"  # before any reading
     await _analyze(hass, monitor)
-    assert _wait(monitor) == timedelta(minutes=10)
+    assert _wait(monitor) == timedelta(minutes=8)
     hass.states.async_set("binary_sensor.area_occupancy", "on")
-    assert _wait(monitor) == timedelta(minutes=2)
+    assert _wait(monitor) == timedelta(minutes=4)
     decider.answer = decision(flood=2)
+    await _analyze(hass, monitor)
+    assert _wait(monitor) == timedelta(minutes=1)
+
+
+async def test_decision_backs_off_while_calm(hass: HomeAssistant, ai: FakeAI, decider: FakeDecision) -> None:
+    occupancy = "binary_sensor.area_occupancy"
+    hass.states.async_set(occupancy, "on")
+    monitor = await _setup(hass, **DECIDE, occupancy_entity=occupancy)
+    monitor._unsubs.append(async_track_state_change_event(hass, [occupancy], monitor._on_occupancy))
+    waits = []
+    for _ in range(4):
+        await _analyze(hass, monitor)
+        waits.append(_wait(monitor).total_seconds() / 60)
+    assert waits == [4, 8, 16, 16]  # the first reading changes the levels from unknown to 0
+
+    with patch.object(HazardMonitor, "async_start"):  # the back-off survives a restart
+        await hass.config_entries.async_reload(monitor.entry.entry_id)
+        await hass.async_block_till_done()
+    monitor = monitor.entry.runtime_data
+    monitor._unsubs.append(async_track_state_change_event(hass, [occupancy], monitor._on_occupancy))
+    assert _wait(monitor) == timedelta(minutes=16)
+
+    hass.states.async_set(occupancy, "off")
+    assert _wait(monitor) == timedelta(minutes=60)
+    hass.states.async_set(occupancy, "on")  # someone came in
+    await hass.async_block_till_done()
+    assert _wait(monitor) == timedelta(minutes=4)
+
+    decider.answer = decision(smoke=1)
+    await _analyze(hass, monitor)
+    await _analyze(hass, monitor)
+    assert _wait(monitor) == timedelta(minutes=4)
+    decider.answer = decision(smoke=2)  # a risk: back to the table at once
     await _analyze(hass, monitor)
     assert _wait(monitor) == timedelta(minutes=1)
 
@@ -851,7 +884,7 @@ async def test_occupancy_cooldown(
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize(("options", "minutes"), [({}, 90), (DECIDE, 15)])
+@pytest.mark.parametrize(("options", "minutes"), [({}, 90), (DECIDE, 75)])
 async def test_problem_when_stale(
     hass: HomeAssistant, ai: FakeAI, decider: FakeDecision, freezer, options: dict[str, Any], minutes: int
 ) -> None:
@@ -887,7 +920,7 @@ async def test_fallback_uses_the_ai_task_cadence(hass: HomeAssistant, ai: FakeAI
     decider.answer = decision()
     await _analyze(hass, monitor)
     assert monitor.diagnostics()["cadence_profile"] == "decision"
-    assert _wait(monitor) == timedelta(minutes=2)
+    assert _wait(monitor) == timedelta(minutes=8)  # the levels did not change: calm since the fallback
 
 
 # ------------------------------------------------ evidence on rising risk

@@ -56,6 +56,10 @@ class CadenceProfile:
     highest level. "active" applies when the occupancy or workday entity is on
     (or when neither is configured); "idle" keeps a slower 24/7 baseline. From
     "medium" up the two coincide: a real risk is urgent at any hour.
+
+    With ``active_max`` and ``idle_max`` the time doubles at every analysis in
+    a row that leaves the levels unchanged, up to these limits: a calm scene is
+    looked at less and less often, and any change goes back to the table.
     """
 
     name: str
@@ -64,6 +68,8 @@ class CadenceProfile:
     occupancy_cooldown: int  # between two analyses, for the extra one when the area becomes occupied
     retry: int  # after a failed analysis
     stale: int  # no successful analysis for this long -> problem sensor on
+    active_max: tuple[int, int, int, int, int] | None = None
+    idle_max: tuple[int, int, int, int, int] | None = None
 
 
 CADENCE_AI_TASK: Final = CadenceProfile(
@@ -74,15 +80,19 @@ CADENCE_AI_TASK: Final = CadenceProfile(
     retry=5,
     stale=90,
 )
-# A decision engine answers in about a second.
+# A decision engine answers in about a second. To save the energy of the
+# inference, a calm scene backs off: 4 -> 8 -> 16 minutes at level 0 while active.
 CADENCE_DECISION: Final = CadenceProfile(
     name="decision",
-    active=(2, 2, 1, 1, 1),
-    idle=(10, 5, 1, 1, 1),
+    active=(4, 2, 1, 1, 1),
+    idle=(8, 4, 1, 1, 1),
     occupancy_cooldown=2,
     retry=2,
-    stale=15,
+    stale=75,  # above the longest wait
+    active_max=(16, 8, 1, 1, 1),
+    idle_max=(60, 30, 1, 1, 1),
 )
+MAX_CALM_STEPS: Final = 8  # doublings counted, enough to reach any limit
 # How often the text engine is called after a decision engine, by its own clock:
 # never at level 0, at once when the risk rises. Only "active", "idle" and "retry" apply.
 CADENCE_TEXTS: Final = CadenceProfile(

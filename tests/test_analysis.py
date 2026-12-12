@@ -9,6 +9,7 @@ from custom_components.hazard_analysis.analysis import (
     cadence_minutes,
     decision_level,
     level_name,
+    next_calm,
     parse_decision,
     parse_reading,
     parse_scores,
@@ -85,13 +86,34 @@ def test_cadence_profiles() -> None:
 
     assert table(CADENCE_AI_TASK, True) == [15, 10, 5, 2, 1]
     assert table(CADENCE_AI_TASK, False) == [60, 30, 5, 2, 1]
-    assert table(CADENCE_DECISION, True) == [2, 2, 1, 1, 1]
-    assert table(CADENCE_DECISION, False) == [10, 5, 1, 1, 1]
+    assert table(CADENCE_DECISION, True) == [4, 2, 1, 1, 1]
+    assert table(CADENCE_DECISION, False) == [8, 4, 1, 1, 1]
     for active in (True, False):  # retry after a failure
         assert table(CADENCE_AI_TASK, active, last_failed=True) == [5, 5, 5, 2, 1]
         assert table(CADENCE_DECISION, active, last_failed=True) == [2, 2, 1, 1, 1]
+        assert table(CADENCE_DECISION, active, last_failed=True, calm=8) == [2, 2, 1, 1, 1]
     limits = [(p.occupancy_cooldown, p.retry, p.stale) for p in (CADENCE_AI_TASK, CADENCE_DECISION)]
-    assert limits == [(10, 5, 90), (2, 2, 15)]
+    assert limits == [(10, 5, 90), (2, 2, 75)]
+
+
+def test_calm_backoff() -> None:
+    def waits(level: int, active: bool) -> list[int]:
+        return [cadence_minutes(level, active, profile=CADENCE_DECISION, calm=calm) for calm in range(7)]
+
+    assert waits(0, True) == [4, 8, 16, 16, 16, 16, 16]
+    assert waits(0, False) == [8, 16, 32, 60, 60, 60, 60]
+    assert waits(1, True) == [2, 4, 8, 8, 8, 8, 8]
+    assert waits(1, False) == [4, 8, 16, 30, 30, 30, 30]
+    for level in (2, 3, 4):  # a real risk never slows down
+        assert set(waits(level, True) + waits(level, False)) == {1}
+    assert cadence_minutes(0, True, calm=5) == 15  # the AI Task profile has no back-off
+    assert CADENCE_DECISION.stale > max(CADENCE_DECISION.idle_max)
+
+    zero, smoke = dict.fromkeys(HAZARDS, 0), {**dict.fromkeys(HAZARDS, 0), "smoke": 1}
+    assert next_calm(2, zero, zero, False) == 3
+    assert next_calm(8, zero, zero, False) == 8
+    assert next_calm(3, zero, smoke, False) == 0
+    assert next_calm(3, smoke, smoke, True) == 0  # a lower reading waits for its confirmation
 
 
 def test_should_save_evidence() -> None:

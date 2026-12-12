@@ -145,7 +145,7 @@ Home Assistant.
 | `sensor.hazard_monitor_recommendation` | Corrective action. Attribute `action_required`. |
 | `sensor.hazard_monitor_last_analysis` | Time of the last successful analysis. |
 | `binary_sensor.hazard_monitor_hazard` | `on` (unsafe) at level 3 or more. |
-| `binary_sensor.hazard_monitor_problem` | `on` when the last attempt failed or nothing succeeded for too long: 90 minutes, 15 with the decision engine. Attributes `last_error`, `last_attempt`. |
+| `binary_sensor.hazard_monitor_problem` | `on` when the last attempt failed or nothing succeeded for too long: 90 minutes, 75 with the decision engine. Attributes `last_error`, `last_attempt`. |
 | `binary_sensor.hazard_monitor_analyzing` | `on` while an analysis is running. |
 | `binary_sensor.hazard_monitor_deescalation_pending` | `on` while a lower reading waits for confirmation. |
 | `button.hazard_monitor_analyze_now` | Runs an analysis right away. |
@@ -209,17 +209,21 @@ Minutes between two analyses, by the current highest level. *Active* means occup
 
 | Level | AI Task, active | AI Task, idle | Decision engine, active | Decision engine, idle |
 | --- | --- | --- | --- | --- |
-| none (0) | 15 | 60 | 2 | 10 |
-| low (1) | 10 | 30 | 2 | 5 |
+| none (0) | 15 | 60 | 4 → 8 → 16 | 8 → 16 → 32 → 60 |
+| low (1) | 10 | 30 | 2 → 4 → 8 | 4 → 8 → 16 → 30 |
 | medium (2) | 5 | 5 | 1 | 1 |
 | high (3) | 2 | 2 | 1 | 1 |
 | critical (4) | 1 | 1 | 1 | 1 |
+
+To save the energy of the inference, the decision engine slows down while the scene is calm: at levels none and low the
+wait doubles after every analysis that leaves all the levels unchanged, up to the last value of the row. Any change of a
+level, a lower reading waiting for its confirmation and the occupancy sensor turning on go back to the first value.
 
 | | AI Task | Decision engine |
 | --- | --- | --- |
 | Extra analysis when the occupancy sensor turns on: at most one every | 10 min | 2 min |
 | Next attempt after a failure: within | 5 min | 2 min |
-| Problem sensor on without a successful analysis for | 90 min | 15 min |
+| Problem sensor on without a successful analysis for | 90 min | 75 min |
 
 While the fallback AI Task entity stands in for a failed decision engine, the AI Task values apply, until the decision
 engine answers again.

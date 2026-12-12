@@ -20,6 +20,7 @@ from .const import (
     DECISION_THRESHOLD,
     HAZARDS,
     LEVELS,
+    MAX_CALM_STEPS,
     MAX_CONFIDENCE,
     MAX_LEVEL,
     MAX_TEXT,
@@ -189,12 +190,27 @@ def should_save_evidence(previous_max: int, new_max: int) -> bool:
 
 
 def cadence_minutes(
-    level: int, active: bool, last_failed: bool = False, profile: CadenceProfile = CADENCE_AI_TASK
+    level: int,
+    active: bool,
+    last_failed: bool = False,
+    profile: CadenceProfile = CADENCE_AI_TASK,
+    calm: int = 0,
 ) -> int:
-    """Minutes to wait after the last analysis."""
-    table = profile.active if active else profile.idle
-    minutes = table[max(0, min(MAX_LEVEL, level))]
+    """Minutes to wait after the last analysis.
+
+    ``calm`` counts the analyses in a row that left the levels unchanged: with
+    a profile that has limits, each one doubles the wait up to the limit.
+    """
+    index = max(0, min(MAX_LEVEL, level))
+    minutes = (profile.active if active else profile.idle)[index]
+    if (limits := profile.active_max if active else profile.idle_max) is not None:
+        minutes = min(minutes * 2 ** max(0, min(MAX_CALM_STEPS, calm)), max(minutes, limits[index]))
     return min(minutes, profile.retry) if last_failed else minutes
+
+
+def next_calm(calm: int, before: Mapping[str, int | None], after: Mapping[str, int | None], pending: bool) -> int:
+    """Analyses in a row with unchanged levels; a change or a pending de-escalation starts again."""
+    return min(MAX_CALM_STEPS, calm + 1) if before == after and not pending else 0
 
 
 def texts_due(level: int, asked: int | None, elapsed: float, active: bool, last_failed: bool = False) -> bool:
